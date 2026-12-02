@@ -6,7 +6,7 @@
 
 | 命令 | 行为 |
 | --- | --- |
-| `init [--goal TEXT 或 --goal-file PATH] [--max-rounds N] [--template default或pim]` | 初始化专题，不覆盖已有目标、状态或配置；空目标不能运行 |
+| `init [--goal TEXT 或 --goal-file PATH] [--max-rounds N] [--template default或pim] [--git-worktrees]` | 初始化专题，不覆盖已有目标、状态或配置；空目标不能运行 |
 | `check` | 只读校验 Worker 配置 |
 | `step` | 执行一次 Expert、Executor 或收尾调用 |
 | `run [--debug-probes / --no-debug-probes]` | 执行到领域终态、探针断点或调用失败 |
@@ -19,6 +19,14 @@
 退出码：一般成功为 0，输入或执行错误为 2；`run`/`resume` 分别以 0、3、4、5 表示 `COMPLETED`、`IN_PROGRESS`、`BLOCKED`、`BUDGET_EXHAUSTED`。正常探针断点等待返回 0（专题仍为 `IN_PROGRESS`）。预算耗尽不是调用失败，也不表示目标已完成。
 
 `--debug-probes` 在专家提交探针后、Executor 派发前正常结束并释放锁。设置保存在专题 `.debug-probes` 标记中；后续 `run`/`resume` 执行当前探针，到下一探针再次停下。首次启用时已有待执行探针也会先停下供检查。`--no-debug-probes` 显式恢复自动运行；`step` 仍只派发一次角色。`status` 的 `debug_probes` 表示选项，`probe_breakpoint` 表示无错误且空闲的探针等待。
+
+### 可选的 Git 候选轮次
+
+在 Git 工程根目录为专题运行 `init --git-worktrees`，可在首份探针发布前启用。启用时的已提交 HEAD 是初始基线，专题的 `.git-worktrees` 记录其私有 Git 引用名。原工作区的未提交修改不参与实验。
+
+Expert 在探针首行写 `WORKSPACE: read-only` 或 `WORKSPACE: git-worktree`。只读调查沿用原工程目录；修改源码的探针从专题基线建立独立的 detached worktree。Executor 在其中保留受测源码，将验证输出写在轮次目录。ArcHa 收录已跟踪和新增的非忽略文件；若忽略的源码也是实验输入，Executor 需显式暂存。构建缓存可随候选清理。
+
+每轮的 `candidate.json` 记录基线和候选提交，`candidate.patch` 保存含二进制内容的差异，可在对应基线上用 `git apply --binary` 重放非空补丁。Expert 结合 `result.md` 审阅候选，在下一探针或收尾回合提交裁决及理由。ArcHa 持久化裁决，采纳时推进专题私有引用，拒绝时保留此前基线，再移除该轮 worktree。用户自行决定是否将已采纳的提交合入分支。若 Git 拒绝清理，错误会指出原因；排除原因后运行 `resume`，引擎先完成原裁决，再发布状态和探针。
 
 工程 `.archa/workers.json` 优先；缺省使用 [分发配置](scaffold/workers.json)，两个角色均为 Codex。例如自定义 Executor：
 
@@ -45,7 +53,7 @@
 
 | custom 命令模板变量 | 含义 |
 | --- | --- |
-| `{workdir}` | 目标工程目录，也是进程工作目录 |
+| `{workdir}` | 进程工作目录；代码候选使用本轮 worktree，其余使用目标工程目录 |
 | `{topic_dir}` | 专题目录 |
 | `{prompt_file}` | 本次调用提示文件，调用结束清理；任务仍接入 stdin |
 | `{output_file}` | Expert 临时探针、Executor 临时结果；收尾时为临时状态 |

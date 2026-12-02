@@ -1,6 +1,7 @@
 """Single role dispatch with explicit prepared and published output boundaries."""
 import os
 import re
+from . import candidates
 from .workspace import TopicWorkspace
 from ..adapters.prompts import prompt
 from ..adapters.worker import invoke
@@ -35,6 +36,8 @@ class TopicEngine:
         if not status['debug_probes'] or status['next_action'] != 'executor':
             raise ValueError('revise requires a pending probe in debug mode')
         directory = w.path / 'steps' / f'step-{status["current_round"]:02d}'
+        if (directory / 'candidate.json').exists():
+            raise ValueError('cannot revise a probe after its candidate has started')
         (directory / 'feedback.md').write_text(feedback.strip(), encoding='utf-8')
 
     def configure_debug(self, enabled):
@@ -90,8 +93,23 @@ class TopicEngine:
             output_file = state_file if role == 'expert_finalize' else stage / 'probe.md'
         else:
             state_file, output_file = w.path / 'STATE.md', directory / '.staging.result.md'
-        invoke(w, role, prompt(w, role, directory, state_file, output_file),
-               state_file, output_file, directory / f'.{role}.log')
+        candidate = None
+        if role == 'executor' and (w.path / '.git-worktrees').exists():
+            if candidates.mode(directory / 'probe.md'):
+                candidate = candidates.Candidate(w, directory)
+                candidate.prepare()
+            elif (directory / 'candidate.json').exists():
+                raise ValueError('started candidate requires its original worktree probe')
+        prepared = directory / '.candidate.result.md'
+        if not candidate or not prepared.exists():
+            invoke(w, role, prompt(w, role, directory, state_file, output_file),
+                   state_file, output_file, directory / f'.{role}.log',
+                   workdir=candidate.tree if candidate else w.project)
+            if candidate:
+                os.replace(output_file, prepared)
+        if candidate:
+            candidate.snapshot()
+            output_file = prepared
         if role.startswith('expert'):
             w.commit_expert(directory, status['max_rounds'], finalize=role == 'expert_finalize', revise=revise)
         else:

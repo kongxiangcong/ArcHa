@@ -1,0 +1,173 @@
+"""Exercise real Git worktrees through the deployed file protocol."""
+import json
+import subprocess
+import sys
+
+import pytest
+
+from opc.tests.test_topic_cli import cli, project
+
+
+def git(project, *args):
+    return subprocess.check_output(['git', '-C', str(project), *args]).decode().strip()
+
+
+def setup(project, count):
+    git(project, 'init', '-q')
+    (project / 'source').write_text('original')
+    git(project, 'add', 'source')
+    git(project, '-c', 'user.name=test', '-c', 'user.email=test@example.org',
+        'commit', '-qm', 'initial')
+    (project / 'source').write_text('user edits')
+    cli(project, 'init', '--git-worktrees', '--goal', 'Measure edits', '--max-rounds', str(count))
+    topic = project / '.archa/topics/research'
+    script = project / 'worker.py'
+    script.write_text("""
+import json, sys
+from pathlib import Path
+topic, state, output, cwd = map(Path, sys.argv[1:])
+assert cwd == Path.cwd()
+step = state.parent.parent if state.name == 'STATE.md' and state.parent.name == '.staging.expert' else output.parent
+number = int(step.name[5:])
+prompt = sys.stdin.read()
+if prompt.startswith('Role: expert'):
+    state.write_text((topic / 'STATE.md').read_text())
+    if 'verdict.json' in prompt:
+        with (topic / 'reviews').open('a') as f:
+            f.write('review\\n')
+        verdict = json.loads((topic / 'choice').read_text())
+        (state.parent / 'verdict.json').write_text(json.dumps(verdict))
+    if state != output:
+        mode = 'read-only' if number == 3 else 'git-worktree'
+        output.write_text('WORKSPACE: ' + mode + '\\nProbe')
+else:
+    source = cwd / 'source'
+    original = source.read_text()
+    if number != 3:
+        assert cwd != topic.parents[2]
+        source.write_text(str(number))
+        (cwd / 'binary').write_bytes(bytes([0, number, 255]))
+    output.write_text(original)
+""")
+    worker = {'provider': 'custom', 'command': [sys.executable, str(script),
+              '{topic_dir}', '{state_file}', '{output_file}', '{workdir}']}
+    (project / '.archa/workers.json').write_text(json.dumps(dict(expert=worker, executor=worker)))
+    choose(topic, 'accept')
+    return topic
+
+
+def choose(topic, decision, reason='measured effect'):
+    (topic / 'choice').write_text(json.dumps(dict(decision=decision, reason=reason)))
+
+
+def record(step):
+    return json.loads((step / 'candidate.json').read_text())
+
+
+def test_mixed_rounds_and_final_baseline(project):
+    topic = setup(project, 4)
+    initial = git(project, 'rev-parse', 'HEAD')
+    ref = json.loads((topic / '.git-worktrees').read_text())['ref']
+    steps = [topic / 'steps' / f'step-{n:02d}' for n in range(1, 5)]
+    for index, step in enumerate(steps):
+        if index == 2:
+            choose(topic, 'reject')
+        cli(project, 'step')  # review previous and propose
+        cli(project, 'step')  # execute
+        if index == 2:
+            assert not (step / 'candidate.json').exists()
+            assert (step / 'result.md').read_text() == 'user edits'
+        else:
+            data = record(step)
+            wt = project / '.archa/worktrees' / data['id']
+            assert wt.is_dir()
+            assert (step / 'result.md').read_text() == ('original' if index == 0 else '1')
+            assert 'GIT binary patch' in (step / 'candidate.patch').read_text()
+    choose(topic, 'accept')
+    assert cli(project, 'step')['status'] == 'BUDGET_EXHAUSTED'
+    accepted, rejected, final = [record(steps[n]) for n in (0, 1, 3)]
+    assert accepted['commit'] == rejected['base'] == final['base']
+    assert rejected['decision'] == 'reject' and rejected['resolved']
+    assert final['commit'] == git(project, 'rev-parse', ref)
+    assert git(project, 'rev-parse', 'HEAD') == initial
+    assert (project / 'source').read_text() == 'user edits'
+    assert not list((project / '.archa/worktrees').iterdir())
+    replay = project.parent / 'replay'
+    git(project, 'worktree', 'add', '--detach', str(replay), rejected['base'])
+    git(replay, 'apply', '--index', str(steps[1] / 'candidate.patch'))
+    assert git(replay, 'write-tree') == git(project, 'rev-parse', rejected['commit'] + '^{tree}')
+
+
+@pytest.mark.parametrize('decision', ['accept', 'reject'])
+def test_cleanup_failure_resumes_same_final_decision(project, decision):
+    topic = setup(project, 1)
+    cli(project, 'step')
+    cli(project, 'step')
+    step = topic / 'steps/step-01'
+    wt = project / '.archa/worktrees' / record(step)['id']
+    choose(topic, decision, '')
+    assert 'nonempty reason' in cli(project, 'step', ok=False)
+    assert wt.exists() and 'decision' not in record(step)
+    choose(topic, decision)
+    git(project, 'worktree', 'lock', '--reason', 'keep for inspection', str(wt))
+    assert 'locked' in cli(project, 'step', ok=False)
+    assert wt.exists() and record(step)['decision'] == decision
+    status = cli(project, 'status')
+    assert status['publishing'] and status['next_action'] == 'apply_verdict'
+    assert status['current_round'] == 1 and 'locked' in status['error']
+    reviews = (topic / 'reviews').read_text()
+    choose(topic, 'invalid')
+    git(project, 'worktree', 'unlock', str(wt))
+    cli(project, 'resume', ok=False)  # budget exhausted
+    assert cli(project, 'status')['status'] == 'BUDGET_EXHAUSTED'
+    assert (topic / 'reviews').read_text() == reviews
+    assert not wt.exists() and record(step)['resolved']
+
+
+@pytest.mark.parametrize('boundary', ['after-update-ref', 'after-remove'])
+def test_killed_publisher_finishes_without_second_review(project, boundary):
+    topic = setup(project, 2)
+    cli(project, 'step')
+    cli(project, 'step')
+    step = topic / 'steps/step-01'
+    crash = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from opc.core import candidates
+from opc.core.engine import TopicEngine
+original = candidates.git
+def git(cwd, *args, **kwargs):
+    result = original(cwd, *args, **kwargs)
+    if ((args[0] == 'update-ref' and sys.argv[3] == 'after-update-ref') or
+        (args[:2] == ('worktree', 'remove') and sys.argv[3] == 'after-remove')):
+        os._exit(73)
+    return result
+candidates.git = git
+TopicEngine(sys.argv[2], 'research').step()
+"""
+    result = subprocess.run([sys.executable, '-c', crash, str(project / '.archa/runtime'),
+                             str(project), boundary])
+    assert result.returncode == 73
+    receipt = record(step)
+    assert receipt['reason'] == 'measured effect' and 'resolved' not in receipt
+    assert not (step.parent / 'step-02/probe.md').exists()
+    choose(topic, 'invalid')
+    cli(project, 'step')  # finish original publication and execute the second probe
+    assert (topic / 'reviews').read_text() == 'review\n'
+    assert record(step)['resolved']
+    assert (step.parent / 'step-02/result.md').read_text() == '1'
+
+
+def test_replaced_worktree_at_same_path_is_preserved(project):
+    topic = setup(project, 1)
+    cli(project, 'step')
+    cli(project, 'step')
+    step = topic / 'steps/step-01'
+    data = record(step)
+    wt = project / '.archa/worktrees' / data['id']
+    git(project, 'worktree', 'remove', str(wt))
+    git(project, 'worktree', 'add', '--detach', str(wt), data['commit'])
+    choose(topic, 'reject')
+    assert 'no longer belongs' in cli(project, 'step', ok=False)
+    assert wt.is_dir() and not record(step).get('resolved')
+    assert (step / 'result.md').is_file() and (step / 'candidate.patch').is_file()

@@ -135,6 +135,70 @@ const evidence = {
   "check-run-2.txt": "$ scripts/check.sh\nPASS 4096/4096\nexit 0\n",
 };
 
+const OP_GOAL = `# Goal
+
+## Objective
+降低目标算子在 128×128 典型输入下的 layer_cycles，在保持数值精度误差 < 1e-5 的前提下定位并消除主要访存瓶颈。
+
+## Scope
+仅限 \`kernels/op_kernel.cc\` 与调度参数；不改动硬件仿真器配置。
+
+## Completion criteria
+layer_cycles 相对基线（142,800）下降 ≥ 20%，且精度校验两次复跑 PASS。
+`;
+
+const opState = (status: string, latest: string) => `# Exploration State
+STATUS: ${status}
+MAX_ROUNDS: 5
+
+## 1. Confirmed facts and scope
+基线复测稳定：layer_cycles = 142,800（访存 stall 占 61%），精度校验 PASS。
+
+## 2. Mechanism model and explanations
+内层循环未按 cacheline 对齐，导致 L1 miss 率 38.4%，成为关键路径主导瓶颈。
+
+## 3. Closed branches and conditions
+编译器 -O3 自动向量化未消除跨步访问（受限于指针别名）。
+
+## 4. Open questions and blockers
+分块 + 局部缓冲重排能否把 L1 miss 降至 10% 以下并压缩 layer_cycles。
+
+## 5. Latest cognitive update
+${latest}
+`;
+
+const opProbe1 = `# 基线剖析：layer_cycles 的主要耗时分布在哪里？
+
+## 假设
+端到端周期主要由访存 stall 而非算力吞吐主导。
+
+## 测量对象
+\`layer_cycles\`、\`l1_miss_rate\` 与 \`mem_stall_cycles\`，复跑 2 次取均值。
+`;
+
+const opResult1 = `# 访存 stall 占 61%，layer_cycles 基线 142,800
+
+两次复跑 layer_cycles 均值 142,800（基线），mem_stall_cycles 87,108（61%），L1 miss 率 38.4%；精度校验 PASS。
+
+## 适用条件
+128×128 默认输入、单核仿真配置。
+
+## 证据
+- [profile-baseline.txt](profile-baseline.txt)
+`;
+
+const opProbe2 = `# 引入 32×32 分块与局部缓冲重排，能否将 layer_cycles 降低 25%？
+
+## 假设
+按 32×32 分块并显式消除指针别名后，L1 miss 率可降至 10% 以下，预计 layer_cycles 从 142,800 降至 ~105,000（−26%）。
+
+## 做法
+在 \`kernels/op_kernel.cc\` 中实现 32×32 tiling + \`__restrict__\`，运行精度校验与周期剖析。
+
+## 测量对象
+\`layer_cycles\` 与基线差值、\`l1_miss_rate\` 及数值最大误差。
+`;
+
 const base = {
   max_rounds: 5,
   debug_probes: true,
@@ -143,6 +207,29 @@ const base = {
   goal: GOAL,
 };
 const scenarios: Record<string, Scenario> = {
+  "op-perf-tuning": {
+    ...base,
+    goal: OP_GOAL,
+    status: "IN_PROGRESS",
+    current_round: 2,
+    probe_breakpoint: true,
+    state: opState("IN_PROGRESS", "基线瓶颈已锁定在访存 stall（61%）；待确认第 02 轮分块方案。"),
+    steps: [
+      {
+        files: {
+          "probe.md": opProbe1,
+          "result.md": opResult1,
+          "profile-baseline.txt":
+            "layer_cycles 142800\nmem_stall_cycles 87108\nl1_miss_rate 38.4%\nprecision PASS (max_err=2.1e-7)\n",
+        },
+        logs: ["expert", "executor"],
+      },
+      {
+        files: { "probe.md": opProbe2 },
+        logs: ["expert"],
+      },
+    ],
+  },
   "dma-breakpoint": {
     ...base,
     status: "IN_PROGRESS",
@@ -427,43 +514,110 @@ if (new URLSearchParams(location.search).has("fixture")) {
     };
   };
   api.events = async (topic, step, role, after_seq = 0) => {
-    const has = scenarios[topic].steps[step - 1]?.logs.includes(role);
-    const ts = new Date().toISOString();
+    const has = scenarios[topic]?.steps[step - 1]?.logs.includes(role);
+    const t0 = Date.now() - (step === 1 ? 180_000 : 45_000);
+    const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+    const isExec = role === "executor";
     const events: AgentEvent[] = has
-      ? [
-          {
-            seq: 1,
-            ts,
-            kind: "lifecycle",
-            title: "started",
-            status: "ok",
-            detail: null,
-          },
-          {
-            seq: 2,
-            ts,
-            kind: "command",
-            title: `cat steps/step-${step}/probe.md`,
-            status: "exit 0",
-            detail: null,
-          },
-          {
-            seq: 3,
-            ts,
-            kind: "message",
-            title: "代理消息",
-            status: "ok",
-            detail: `${role} 完成第 ${step} 轮工作`,
-          },
-          {
-            seq: 4,
-            ts,
-            kind: "lifecycle",
-            title: "completed",
-            status: "ok",
-            detail: null,
-          },
-        ]
+      ? isExec
+        ? [
+            {
+              seq: 1,
+              ts: iso(0),
+              kind: "lifecycle",
+              title: "started",
+              status: "ok",
+              detail: `启动 ${role}（第 ${step} 轮）`,
+            },
+            {
+              seq: 2,
+              ts: iso(2),
+              kind: "command",
+              title: `cat .archa/topics/${topic}/steps/step-0${step}/probe.md`,
+              status: "exit 0",
+              detail: "读取当前探针设计与测量要求",
+            },
+            {
+              seq: 3,
+              ts: iso(9),
+              kind: "tool",
+              title:
+                topic === "op-perf-tuning"
+                  ? "apply_patch kernels/op_kernel.cc"
+                  : "apply_patch kernels/gemm_tile.c",
+              status: "ok",
+              detail: "按探针要求应用最小实验改动",
+            },
+            {
+              seq: 4,
+              ts: iso(17),
+              kind: "command",
+              title:
+                topic === "op-perf-tuning"
+                  ? "scripts/profile_op.sh --runs 2"
+                  : "scripts/cycles.sh --runs 2 && scripts/check.sh",
+              status: "exit 0",
+              detail:
+                topic === "op-perf-tuning"
+                  ? "layer_cycles=142800, mem_stall=61%, precision=PASS"
+                  : "dma_wait_cycles=5296 (-71%), total_cycles=83580 (-13%), PASS 4096/4096",
+            },
+            {
+              seq: 5,
+              ts: iso(22),
+              kind: "message",
+              title: "写入 result.md 与证据文件",
+              status: "ok",
+              detail: `Executor 已汇总第 ${step} 轮测量结果并提交证据`,
+            },
+            {
+              seq: 6,
+              ts: iso(24),
+              kind: "lifecycle",
+              title: "completed",
+              status: "ok",
+              detail: null,
+            },
+          ]
+        : [
+            {
+              seq: 1,
+              ts: iso(0),
+              kind: "lifecycle",
+              title: "started",
+              status: "ok",
+              detail: `启动 ${role}（第 ${step} 轮）`,
+            },
+            {
+              seq: 2,
+              ts: iso(3),
+              kind: "command",
+              title: `cat .archa/topics/${topic}/GOAL.md STATE.md`,
+              status: "exit 0",
+              detail: "同步当前目标与认知状态",
+            },
+            {
+              seq: 3,
+              ts: iso(11),
+              kind: "message",
+              title:
+                role === "expert_revise"
+                  ? "根据用户反馈修订探针假设"
+                  : role === "expert_finalize"
+                    ? "消化最终结果并更新 STATE.md"
+                    : "提出下一轮最小验证探针",
+              status: "ok",
+              detail: `Expert 完成第 ${step} 轮分析并生成 probe.md`,
+            },
+            {
+              seq: 4,
+              ts: iso(14),
+              kind: "lifecycle",
+              title: "completed",
+              status: "ok",
+              detail: null,
+            },
+          ]
       : [];
     const batch = events.filter((e) => e.seq > after_seq);
     return {

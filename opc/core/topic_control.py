@@ -90,7 +90,7 @@ def tree_members(record):
     return members
 
 
-def end_previous(workspace, record):
+def end_previous(workspace, record, *, publish_outputs=True):
     if not record:
         return
     # Only the exclusive lock holder may recover an abandoned execution.
@@ -115,7 +115,7 @@ def end_previous(workspace, record):
                 raise ValueError('unknown execution: cannot confirm previous process tree ended')
             time.sleep(.01)
     from .workspace import TopicWorkspace
-    TopicWorkspace(workspace.project, record['topic']).recover()
+    TopicWorkspace(workspace.project, record['topic']).recover(publish=publish_outputs)
     (workspace.control / ('.stop-' + record['id'])).unlink(missing_ok=True)
     (workspace.control / '.execution.json').unlink(missing_ok=True)
 
@@ -174,7 +174,7 @@ def lifecycle(workspace, *, role=None):
                     yield
             finally:
                 # Only the lifecycle owner cleans the execution after tree exit.
-                end_previous(workspace, record)
+                end_previous(workspace, record, publish_outputs=False)
         except Exception as exc:
             error_path.write_text(str(exc), encoding='utf-8')
             raise

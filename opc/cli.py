@@ -22,6 +22,8 @@ def main(argv=None):
         if command == 'resume':
             p.add_argument('--add-rounds', type=int)
         if command == 'init':
+            p.add_argument('--git-worktrees', action='store_true',
+                           help='isolate code-changing probes in detached Git worktrees')
             goal = p.add_mutually_exclusive_group()
             goal.add_argument('--goal', default='')
             goal.add_argument('--goal-file', type=Path)
@@ -31,7 +33,8 @@ def main(argv=None):
     try:
         workspace = TopicWorkspace(args.project, args.topic)
         if args.command == 'init':
-            result = workspace.initialize(args.goal_file.read_text() if args.goal_file else args.goal, args.max_rounds, args.template)
+            result = workspace.initialize(args.goal_file.read_text() if args.goal_file else args.goal, args.max_rounds, args.template,
+                                          git_worktrees=args.git_worktrees)
         elif args.command == 'check':
             from .adapters.worker import configuration
             result = {'roles': list(configuration(workspace))}
