@@ -252,8 +252,8 @@ state, output, topic = map(pathlib.Path, (state, output, topic))
 text = sys.stdin.read()
 print(role + ' diagnostic output', flush=True)
 if 'Role: expert_revise' in text:
-    assert 'CURRENT PROBE' in text and 'Measure the exact integer sum.' in text
-    assert 'USER DIRECTION' in text and 'Focus on negative integers' in text
+    assert '<current_probe>' in text and 'Measure the exact integer sum.' in text
+    assert '<user_direction>' in text and 'Focus on negative integers' in text
     time.sleep(2)
     state.write_text((topic / 'STATE.md').read_text())
     output.write_text('# Revised probe\n\nMeasure negative integer sums.')

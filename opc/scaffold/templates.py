@@ -1,9 +1,21 @@
 """Domain-neutral topic templates."""
-GOAL = '# Goal\n\n## Objective\n{goal}\n\n## Scope\n\n## Environment entry\n\n## Completion criteria\n'
+GOAL = '''# Goal
+<!-- Keep shared rules here. Link existing instructions or put long commands and case tables in RUNBOOK.md. -->
+
+## Objective
+{goal}
+
+## Scope
+
+## Environment entry
+
+## Completion criteria
+'''
 STATE = '''# Exploration State
 STATUS: IN_PROGRESS
 MAX_ROUNDS: {max_rounds}
 
+<!-- Keep current findings and evidence paths here. Leave past operations in their round. -->
 ## 1. Confirmed facts and scope
 
 ## 2. Mechanism model and explanations
@@ -17,10 +29,7 @@ MAX_ROUNDS: {max_rounds}
 
 PIM_GOAL = GOAL + '''
 ## PIM investigation context (optional)
-<!-- Record simulator/source entry, workload and mapping, hardware assumptions,
-measurement command and correctness checks when relevant to this objective.
-Check the critical path or benefit bound before choosing a costly experiment.
-Verify that each proposed intervention actually changes the intended mechanism. -->
+<!-- Identify the simulator, workload, hardware assumptions and correctness criteria. -->
 '''
 
 

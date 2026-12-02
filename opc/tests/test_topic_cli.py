@@ -148,13 +148,22 @@ def test_commands_accept_prompt_path_and_stdin_with_file_results(project):
     script = project / 'worker.py'
     script.write_text("""import pathlib, sys
 role, state, output, prompt, topic = sys.argv[1:]
-assert 'Investigate evidence' in pathlib.Path(prompt).read_text()
+text = pathlib.Path(prompt).read_text()
+assert '<goal>' in text and 'Investigate evidence' in text and '<state>' in text
+runbook = pathlib.Path(topic) / 'RUNBOOK.md'
+if runbook.is_file():
+    assert f'Reference runbook (read only as needed): {runbook}' in text
+    assert runbook.read_text() not in text
+else:
+    assert 'Reference runbook' not in text
 if role == 'expert':
+    assert '<previous_result>' not in text
     current = (pathlib.Path(topic) / 'STATE.md').read_text()
     assert 'STATUS: IN_PROGRESS' in current
     pathlib.Path(state).write_text(current + '\\nEvidence reviewed.\\n')
     pathlib.Path(output).write_text('One focused question')
 else:
+    assert '<probe>\\nOne focused question\\n</probe>' in text
     pathlib.Path(output).write_text('Actual observation\\n')
     print('Final chat is diagnostic only')
     print('Diagnostic only', file=sys.stderr)
@@ -164,6 +173,7 @@ else:
                 for role in ('expert', 'executor')}
     (project / '.archa/workers.json').write_text(json.dumps(config))
     assert cli(project, 'step')['next_action'] == 'executor'
+    (project / '.archa/topics/research/RUNBOOK.md').write_text('Detailed command sentinel')
     assert cli(project, 'step')['completed_rounds'] == 1
     step = project / '.archa/topics/research/steps/step-01'
     assert (step / 'result.md').read_text() == 'Actual observation\n'
@@ -381,7 +391,7 @@ if state:
     completed = 'expert_finalize' in role
     status = 'COMPLETED' if completed else 'IN_PROGRESS'
     path.write_text('# Exploration State\\nSTATUS: ' + status + '\\nMAX_ROUNDS: 1\\n\\nObserved exact integer mismatch.')
-    probe = re.search(r"write one probe to (.+?)\\. COMPLETED", prompt)
+    probe = re.search(r"write one probe to (.+)\\.", prompt)
     if probe:
         pathlib.Path(probe[1]).write_text('Compare [9007199254740993] to exact integer sum.')
 else:
@@ -465,9 +475,9 @@ def test_deployed_revise_preserves_round_and_failed_proposal(project):
     worker.write_text("""import pathlib, sys
 state, output = map(pathlib.Path, sys.argv[1:])
 text = sys.stdin.read()
-assert 'CURRENT PROBE\\n# Probe' in text and 'Inspect evidence' in text
-assert 'USER DIRECTION' in text and 'Focus on the baseline' in text
-assert 'already reflected in STATE' in text
+assert '<current_probe>\\n# Probe' in text and 'Inspect evidence' in text
+assert '<user_direction>' in text and 'Focus on the baseline' in text
+assert 'Keep IN_PROGRESS' in text and 'For COMPLETED or BLOCKED' not in text
 state.write_text(state.parents[3].joinpath('STATE.md').read_text())
 output.write_text('Revised baseline probe')
 """)
@@ -494,7 +504,7 @@ def test_deployed_expert_receives_probe_hypothesis_and_evidence_contract(project
     worker.write_text("""import pathlib, sys
 state, output, topic = map(pathlib.Path, sys.argv[1:])
 text = sys.stdin.read()
-assert 'A continuing probe must include the current hypothesis and its supporting' in text
+assert 'hypothesis and supporting' in text
 assert 'evidence or rationale' in text
 state.write_text((topic / 'STATE.md').read_text())
 output.write_text('# Hypothesis\\nFloat conversion loses integer precision.\\n\\n'
