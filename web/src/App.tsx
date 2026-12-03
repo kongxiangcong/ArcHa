@@ -12,6 +12,11 @@ import type {
   Excerpt,
   AgentEvent,
 } from "./types";
+// PROTOTYPE — throwaway layout variants, active only with ?variant=.
+import {
+  WorkbenchPrototype,
+  PrototypeSwitcher,
+} from "./prototype-workbench/WorkbenchPrototype";
 
 const roles: Record<Role, string> = {
   expert: "Expert",
@@ -441,6 +446,9 @@ export default function App() {
   const [material, setMaterial] = useState("");
   const [error, setError] = useState("");
   const [now, setNow] = useState(Date.now());
+  const [variant, setVariant] = useState(
+    new URLSearchParams(location.search).get("variant"),
+  );
   const [theme, setTheme] = useState(
     localStorage.getItem("archa-theme") || "system",
   );
@@ -473,7 +481,9 @@ export default function App() {
     setMaterial("");
     setDrawerOpen(false);
     if (!topic) return;
-    history.replaceState(null, "", "?" + new URLSearchParams({ topic }));
+    const params = new URLSearchParams(location.search);
+    params.set("topic", topic);
+    history.replaceState(null, "", "?" + params);
     let active = true;
     const cancel = poll(async () => {
       try {
@@ -501,9 +511,9 @@ export default function App() {
     opener.current?.focus();
     if (matchMedia("(prefers-reduced-motion: reduce)").matches) setMaterial("");
   };
-  const open = (path: string) => {
+  const open = (path: string, trace = false) => {
     if (!drawerOpen) opener.current = document.activeElement as HTMLElement;
-    setTraceOpen(false);
+    setTraceOpen(trace);
     setMaterial(path);
     setCopied(false);
     setDrawerOpen(true);
@@ -554,175 +564,216 @@ export default function App() {
           </select>
         </label>
       </header>
-      <button
-        className="nav-toggle"
-        aria-expanded={navOpen}
-        onClick={() => setNavOpen(!navOpen)}
-      >
-        专题导航
-      </button>
-      <aside
-        className={`topic-nav ${navOpen ? "expanded" : ""}`}
-        aria-label="专题导航"
-      >
-        <h2>探索专题</h2>
-        {overview?.topics.map((item) => (
-          <button
-            key={item.topic}
-            aria-current={topic === item.topic ? "page" : undefined}
-            onClick={() => {
-              setTopic(item.topic);
-              setNavOpen(false);
+      {variant !== null && (
+        <>
+          <main id="main" className="wb-main">
+            {error && <p role="alert">{error}</p>}
+            {detail && (
+              <WorkbenchPrototype
+                variant={variant}
+                detail={detail}
+                overview={overview}
+                topic={topic}
+                setTopic={setTopic}
+                open={open}
+              />
+            )}
+          </main>
+          <PrototypeSwitcher
+            variant={variant}
+            detail={detail}
+            setVariant={(value) => {
+              const params = new URLSearchParams(location.search);
+              params.set("variant", value);
+              history.replaceState(null, "", "?" + params);
+              setVariant(value);
             }}
+          />
+        </>
+      )}
+      {variant === null && (
+        <>
+          <button
+            className="nav-toggle"
+            aria-expanded={navOpen}
+            onClick={() => setNavOpen(!navOpen)}
           >
-            {item.topic}
+            专题导航
           </button>
-        ))}
-      </aside>
-      <main id="main">
-        <div className="heading">
-          <div>
-            <p>{overview?.project}</p>
-            <h1>{topic || "探索专题"}</h1>
-          </div>
-          <label>
-            选择专题{" "}
-            <select
-              aria-label="选择专题"
-              value={topic}
-              onChange={(event) => setTopic(event.target.value)}
-            >
-              {overview?.topics.map((item) => (
-                <option key={item.topic} value={item.topic}>
-                  {item.topic}
-                  {item.error ? " · 读取错误" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        {error && <p role="alert">{error}</p>}
-        {overview?.topics.length === 0 && (
-          <p>尚无专题。请先使用 CLI 初始化专题。</p>
-        )}
-        {detail && (
-          <>
-            <section aria-label="专题与执行状态" className="status-panel">
-              <p>
-                专题状态 <strong>{detail.status}</strong> · 已完成{" "}
-                {detail.completed_rounds} / {detail.max_rounds} 轮
-              </p>
-              <p>
-                执行活动{" "}
-                <strong>{activities[detail.activity || "unknown"]}</strong>
-                {detail.publishing && " · 成果提交中"}
-              </p>
-              {detail.probe_breakpoint && <p>探针断点等待</p>}
-              {execution && (
-                <p>
-                  {roles[execution.role]} · 第 {execution.round} 轮 · 开始{" "}
-                  <time dateTime={execution.started_at}>
-                    {new Date(execution.started_at).toLocaleString()}
-                  </time>{" "}
-                  · 持续{" "}
-                  {Math.max(
-                    0,
-                    Math.floor((now - Date.parse(execution.started_at)) / 1000),
-                  )}{" "}
-                  秒
-                </p>
-              )}
-              {detail.error && <p role="alert">最近错误：{detail.error}</p>}
-            </section>
-            {overview?.control && <Controls key={topic} detail={detail} />}
-            <section aria-label="目标">
-              <h2>探索目标</h2>
-              {card(
-                detail.materials.find((item) => item.name === "GOAL.md"),
-                "GOAL.md",
-              )}
-            </section>
-            <section aria-label="认知状态">
-              <h2>当前认知状态</h2>
-              <p className="muted">STATE.md 是当前认知，不是历史轮次快照。</p>
-              {(() => {
-                const state = detail.materials.find(
-                  (item) => item.name === "STATE.md",
-                );
-                return state ? (
-                  <>
-                    <button onClick={() => open(state.path)}>
-                      STATE.md · 阅读原件
-                    </button>
-                    {state.sections?.length
-                      ? state.sections.map((section, index) => (
-                          <div key={index} className="state-section">
-                            {preview(section)}
-                          </div>
-                        ))
-                      : state.excerpt && preview(state.excerpt)}
-                  </>
-                ) : (
-                  <p>STATE.md · 材料缺失</p>
-                );
-              })()}
-              {detail.materials
-                .filter((item) => !["GOAL.md", "STATE.md"].includes(item.name))
-                .map((item) => (
-                  <button key={item.path} onClick={() => open(item.path)}>
-                    {item.name}
-                  </button>
-                ))}
-            </section>
-            <div aria-label="探索轮次">
-              {[...detail.rounds].reverse().map((item) => (
-                <section
-                  key={item.number}
-                  aria-label={
-                    item.number === detail.current_round && !item.completed
-                      ? "当前探针"
-                      : `第 ${item.number} 轮`
-                  }
+          <aside
+            className={`topic-nav ${navOpen ? "expanded" : ""}`}
+            aria-label="专题导航"
+          >
+            <h2>探索专题</h2>
+            {overview?.topics.map((item) => (
+              <button
+                key={item.topic}
+                aria-current={topic === item.topic ? "page" : undefined}
+                onClick={() => {
+                  setTopic(item.topic);
+                  setNavOpen(false);
+                }}
+              >
+                {item.topic}
+              </button>
+            ))}
+          </aside>
+          <main id="main">
+            <div className="heading">
+              <div>
+                <p>{overview?.project}</p>
+                <h1>{topic || "探索专题"}</h1>
+              </div>
+              <label>
+                选择专题{" "}
+                <select
+                  aria-label="选择专题"
+                  value={topic}
+                  onChange={(event) => setTopic(event.target.value)}
                 >
-                  <h2>
-                    第 {item.number} 轮 ·{" "}
-                    {item.completed ? "结果已提交" : "待执行探针"}
-                  </h2>
-                  {card(
-                    item.materials.find((value) => value.name === "probe.md"),
-                    "probe.md",
+                  {overview?.topics.map((item) => (
+                    <option key={item.topic} value={item.topic}>
+                      {item.topic}
+                      {item.error ? " · 读取错误" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {error && <p role="alert">{error}</p>}
+            {overview?.topics.length === 0 && (
+              <p>尚无专题。请先使用 CLI 初始化专题。</p>
+            )}
+            {detail && (
+              <>
+                <section aria-label="专题与执行状态" className="status-panel">
+                  <p>
+                    专题状态 <strong>{detail.status}</strong> · 已完成{" "}
+                    {detail.completed_rounds} / {detail.max_rounds} 轮
+                  </p>
+                  <p>
+                    执行活动{" "}
+                    <strong>{activities[detail.activity || "unknown"]}</strong>
+                    {detail.publishing && " · 成果提交中"}
+                  </p>
+                  {detail.probe_breakpoint && <p>探针断点等待</p>}
+                  {execution && (
+                    <p>
+                      {roles[execution.role]} · 第 {execution.round} 轮 · 开始{" "}
+                      <time dateTime={execution.started_at}>
+                        {new Date(execution.started_at).toLocaleString()}
+                      </time>{" "}
+                      · 持续{" "}
+                      {Math.max(
+                        0,
+                        Math.floor(
+                          (now - Date.parse(execution.started_at)) / 1000,
+                        ),
+                      )}{" "}
+                      秒
+                    </p>
                   )}
+                  {detail.error && <p role="alert">最近错误：{detail.error}</p>}
+                </section>
+                {overview?.control && <Controls key={topic} detail={detail} />}
+                <section aria-label="目标">
+                  <h2>探索目标</h2>
                   {card(
-                    item.materials.find((value) => value.name === "result.md"),
-                    "result.md",
+                    detail.materials.find((item) => item.name === "GOAL.md"),
+                    "GOAL.md",
                   )}
-                  <div className="material-buttons">
-                    {item.materials
-                      .filter(
-                        (value) =>
-                          !["probe.md", "result.md"].includes(value.name),
-                      )
-                      .map((value) => (
-                        <button
-                          key={value.path}
-                          onClick={() => open(value.path)}
-                        >
-                          {value.name}
+                </section>
+                <section aria-label="认知状态">
+                  <h2>当前认知状态</h2>
+                  <p className="muted">
+                    STATE.md 是当前认知，不是历史轮次快照。
+                  </p>
+                  {(() => {
+                    const state = detail.materials.find(
+                      (item) => item.name === "STATE.md",
+                    );
+                    return state ? (
+                      <>
+                        <button onClick={() => open(state.path)}>
+                          STATE.md · 阅读原件
                         </button>
-                      ))}
-                    {item.logs.map((log) => (
-                      <button key={log.path} onClick={() => open(log.path)}>
-                        {roles[log.role]} · stdout / stderr
+                        {state.sections?.length
+                          ? state.sections.map((section, index) => (
+                              <div key={index} className="state-section">
+                                {preview(section)}
+                              </div>
+                            ))
+                          : state.excerpt && preview(state.excerpt)}
+                      </>
+                    ) : (
+                      <p>STATE.md · 材料缺失</p>
+                    );
+                  })()}
+                  {detail.materials
+                    .filter(
+                      (item) => !["GOAL.md", "STATE.md"].includes(item.name),
+                    )
+                    .map((item) => (
+                      <button key={item.path} onClick={() => open(item.path)}>
+                        {item.name}
                       </button>
                     ))}
-                  </div>
                 </section>
-              ))}
-              {!detail.rounds.length && <p>尚无轮次材料</p>}
-            </div>
-          </>
-        )}
-      </main>
+                <div aria-label="探索轮次">
+                  {[...detail.rounds].reverse().map((item) => (
+                    <section
+                      key={item.number}
+                      aria-label={
+                        item.number === detail.current_round && !item.completed
+                          ? "当前探针"
+                          : `第 ${item.number} 轮`
+                      }
+                    >
+                      <h2>
+                        第 {item.number} 轮 ·{" "}
+                        {item.completed ? "结果已提交" : "待执行探针"}
+                      </h2>
+                      {card(
+                        item.materials.find(
+                          (value) => value.name === "probe.md",
+                        ),
+                        "probe.md",
+                      )}
+                      {card(
+                        item.materials.find(
+                          (value) => value.name === "result.md",
+                        ),
+                        "result.md",
+                      )}
+                      <div className="material-buttons">
+                        {item.materials
+                          .filter(
+                            (value) =>
+                              !["probe.md", "result.md"].includes(value.name),
+                          )
+                          .map((value) => (
+                            <button
+                              key={value.path}
+                              onClick={() => open(value.path)}
+                            >
+                              {value.name}
+                            </button>
+                          ))}
+                        {item.logs.map((log) => (
+                          <button key={log.path} onClick={() => open(log.path)}>
+                            {roles[log.role]} · stdout / stderr
+                          </button>
+                        ))}
+                      </div>
+                    </section>
+                  ))}
+                  {!detail.rounds.length && <p>尚无轮次材料</p>}
+                </div>
+              </>
+            )}
+          </main>
+        </>
+      )}
       {material && (
         <aside
           ref={drawer}

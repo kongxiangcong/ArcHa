@@ -50,6 +50,7 @@ RUNTIME_FILES = (
     'opc/log.py',
     'opc/core/workspace.py',
     'opc/core/engine.py',
+    'opc/core/candidates.py',
     'opc/core/topic_control.py',
     'opc/adapters/prompts.py',
     'opc/adapters/worker.py',

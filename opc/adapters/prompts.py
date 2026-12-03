@@ -1,76 +1,86 @@
-"""Stateless role context, with historical evidence available only on demand."""
-EXPERT = '''Update the complete cognitive state, distinguishing confirmed facts from explanations
-and unverified hypotheses. Keep evidence locations and scope, not an accumulating transcript.
-Absorb the latest result only once: if it is already reflected in STATE, reuse that
-understanding without counting the same observation again.
-Start from the goal, existing baseline and key unknowns. Establish the relevant
-system boundary and evolve a global mechanism model as evidence arrives; leave
-unknowns explicit rather than requiring a complete first-round decomposition.
-Select one key question by its potential goal benefit, information value and
-investigation cost. Record why it matters to the global goal. Use source/document
-review, existing data analysis, or a minimal experiment; an A/B experiment is optional.
-For performance goals, consider critical paths or a benefit bound and distinguish
-local improvements from end-to-end gains. Alternate investigation and optimization
-as useful: a counterfactual code/configuration change can itself test an explanation.
-Keep interventions within the goal's authorized scope; investigation alone does not
-authorize engineering optimization. After resolving a branch, reassess the global model.
-Close branches with reasons and applicable conditions; reopen when conditions change
-or new counterevidence warrants it. A negative result is evidence, not a blocker.
-Before declaring BLOCKED, consider alternative paths; record the missing conditions
-and why no feasible path remains. Declare COMPLETED only when the goal and its
-completion criteria are satisfied. This does not authorize review, merge or publication.
-Include tests required by the goal in the probe and account for their results in
-completion decisions. A continuing probe must include the current hypothesis and its supporting
-evidence or rationale, citing existing evidence locations where available. Specify the question, method,
-necessary conditions, evidence to record, and how to verify interventions took effect,
-correctness and goal benefit.
-Do not change MAX_ROUNDS, authoritative documents, or completed rounds.
-'''
-EXECUTOR = '''Execute only the current probe using the smallest useful investigation.
-Reuse existing sources and original evidence by reference; retain new scripts or
-original artifacts only when needed for reproduction. Do not manufacture a report
-or copy evidence unnecessarily. Verify that configuration/code interventions actually
-took effect before interpreting outcomes; check correctness and goal benefit against
-the baseline. Execute tests required by the goal and
-probe; record their results or explain precisely why they could not run.
-For authorized optimization, retain effective changes and clean up or revert your
-own ineffective experimental changes without undoing others' work. Record what
-remains in the project so later probes use the actual baseline.
-Write actions, actual observations, the answer to the question, evidence locations,
-and applicable conditions. Separate facts from explanations and unverified hypotheses.
-If execution is impossible, record missing conditions honestly; Expert decides whether
-there is an alternative path or the topic is blocked. Never invent results.
-Project modifications and experimental side effects are not automatically rolled back.
-Do not modify cognitive state, the goal, budget, or completed rounds.
-'''
+"""Stateless role context, with historical evidence available on demand."""
+import json
+
+from ..core import candidates
+
+
+EXPERT = """- Keep STATE current: baseline, facts and evidence paths, explanations, hypotheses, closed branches and open questions. Absorb each result once. Leave goal rules in GOAL and past operations in their round.
+- Update the mechanism model as evidence arrives. Choose one question by goal benefit, information value and cost. For performance, distinguish local gains from end-to-end benefit on the critical path.
+- Give the probe's question, hypothesis and supporting evidence or rationale. State its scope and why the answer matters. Use the simplest sufficient method, list actions separately and say when to stop if later work depends on a finding.
+- Specify evidence and checks due this round. For authorized interventions, verify effect, correctness and goal benefit. Account for tests required by the goal before declaring completion.
+- Close branches with reasons and reopen conditions. Before BLOCKED, explain missing conditions and why no alternative remains. COMPLETED requires meeting the goal and does not authorize merge or publication.
+- Preserve the goal, budget and completed rounds."""
+
+EXECUTOR = """- Execute the current probe within the goal's authorization. Run checks due this round and record outcomes or missing conditions.
+- For code or configuration changes, verify the intervention took effect, correctness and benefit against baseline. {retention}
+- Report actions, observations, evidence paths, conclusions and what remains in the workspace. Separate facts from hypotheses. Cite existing evidence and keep new artifacts only as needed for reproduction.
+- Leave the goal, state, budget and completed rounds intact. Expert decides the next step."""
+
+
+def _section(tag, body):
+    body = body.rstrip('\n')
+    return f'<{tag}>\n{body}\n</{tag}>'
 
 
 def prompt(workspace, role, directory, state_file, output_file):
+    topic = workspace.path
     expert = role.startswith('expert')
-    text = (f'Role: {role}\nHistory (read only as needed): {workspace.path / "steps"}\n'
-            f'Write complete {"state" if expert else "result"} to {state_file if expert else output_file}.\n'
-            + (EXPERT if expert else EXECUTOR)
-            + f'\nGOAL\n{(workspace.path / "GOAL.md").read_text()}\n'
-            + f'STATE\n{(workspace.path / "STATE.md").read_text()}\n')
-    if expert:
+    parts = [f'Role: {role}', f'History (read only as needed): {topic / "steps"}']
+    runbook = topic / 'RUNBOOK.md'
+    if runbook.is_file():
+        parts.append(f'Reference runbook (read only as needed): {runbook}')
+    review = None
+    retention = ("Follow the goal's candidate retention rules. By default, keep effective changes "
+                 "and revert only your own ineffective changes.")
+    if (topic / '.git-worktrees').exists():
+        if expert:
+            if role != 'expert_finalize':
+                parts.append('Start each new or revised probe with exactly WORKSPACE: git-worktree '
+                             'for source edits or WORKSPACE: read-only for investigation.')
+            review = candidates.pending_review(directory, finalize=role == 'expert_finalize',
+                                                revise=role == 'expert_revise')
+            if review:
+                record = json.loads((review / 'candidate.json').read_text())
+                tree = workspace.control / 'worktrees' / record['id']
+                parts.append(f'Review the retained candidate at {tree} (read only), commit {record["commit"]}, '
+                             f'base {record["base"]}, patch {review / "candidate.patch"} and result. '
+                             f'In addition to normal outputs write {state_file.parent / "verdict.json"} '
+                             'as JSON with decision ("accept" or "reject") and a nonempty reason.')
+        elif candidates.mode(directory / 'probe.md'):
+            retention = (
+                'Edit only the current detached worktree. Leave the tested source intact for Expert review. '
+                f'Keep evidence outside the worktree in {directory}. ArcHa snapshots Git-trackable files, '
+                'including new files. Explicitly stage any required ignored source.')
+        else:
+            parts.append('Read-only probe: leave project source intact.')
+    parts.extend([
+        f'Write complete {"state" if expert else "result"} to {state_file if expert else output_file}.',
+        _section('role_instructions', EXPERT if expert else EXECUTOR.format(retention=retention)),
+        _section('goal', (topic / 'GOAL.md').read_text()),
+        _section('state', (topic / 'STATE.md').read_text()),
+    ])
+    if not expert:
+        parts.append(_section('probe', (directory / 'probe.md').read_text()))
+    else:
         if role == 'expert_finalize':
-            text += ('Budget reached: digest the final result, write state only. Do not create a probe. '
-                     'Mark COMPLETED if the goal is met; otherwise BUDGET_EXHAUSTED and retain '
-                     'remaining gaps and blocking conditions.\n')
+            directive = ('Digest the final result. Write state only: COMPLETED if the goal is met, '
+                         'otherwise BUDGET_EXHAUSTED with remaining gaps.')
             previous = directory
         else:
-            text += (f'If continuing, mark IN_PROGRESS and write one probe to {output_file}. '
-                     'COMPLETED or BLOCKED requires state only.\n')
-            previous = workspace.path / 'steps' / f'step-{int(directory.name[5:]) - 1:02d}'
+            previous = directory.with_name(f'step-{int(directory.name[5:]) - 1:02d}')
+            if role == 'expert_revise':
+                directive = ('Revise the pending probe using the user direction. Do not execute it. '
+                             f'Keep IN_PROGRESS and write one probe to {output_file}.')
+            else:
+                directive = ('For COMPLETED or BLOCKED write state only. '
+                             f'If continuing, mark IN_PROGRESS and write one probe to {output_file}.')
+        if review:
+            directive = directive.replace('state only', 'state and verdict')
+        parts.append(_section('turn_directive', directive))
         if role == 'expert_revise':
-            text += ('Revise only the current unexecuted probe in response to the user direction. '
-                     'Design the concrete adjustment yourself; do not change the topic goal. '
-                     'Keep STATUS IN_PROGRESS and the existing budget. Do not execute the probe.\n'
-                     + '\nCURRENT PROBE\n' + (directory / 'probe.md').read_text()
-                     + '\nUSER DIRECTION\n' + (directory / 'feedback.md').read_text())
-        if previous.exists():
-            for name in ('probe.md', 'result.md'):
-                text += f'\nPREVIOUS {name}\n{(previous / name).read_text()}\n'
-    else:
-        text += '\nPROBE\n' + (directory / 'probe.md').read_text()
-    return text
+            parts.append(_section('current_probe', (directory / 'probe.md').read_text()))
+            parts.append(_section('user_direction', (directory / 'feedback.md').read_text()))
+        if previous.is_dir():
+            for kind in ('probe', 'result'):
+                parts.append(_section(f'previous_{kind}', (previous / f'{kind}.md').read_text()))
+    return '\n'.join(parts) + '\n'

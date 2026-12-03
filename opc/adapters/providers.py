@@ -89,6 +89,8 @@ def launch(request):
     cleanup_paths = ()
     if spec['provider'] == 'codex':
         argv = ['codex', 'exec', '--ephemeral', '--json', '--skip-git-repo-check', '-C', str(request.project)]
+        if not request.topic.is_relative_to(request.project):
+            argv.extend(['--add-dir', str(request.output_file.parent)])
         if spec['model']:
             argv.extend(['--model', spec['model']])
         if 'reasoning_effort' in spec:

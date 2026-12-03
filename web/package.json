@@ -8,9 +8,11 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build && node scripts/write-notices.mjs",
     "test:browser": "python ../tools/observer_browser_smoke.py",
-    "format": "prettier --write src scripts vite.config.ts"
+    "format": "prettier --write src scripts vite.config.ts",
+    "prototype": "vite --host 127.0.0.1 --open '/?fixture&variant=C&topic=op-perf-tuning'"
   },
   "dependencies": {
+    "@xyflow/react": "^12.10.1",
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "react-markdown": "10.1.0",

@@ -131,9 +131,9 @@ def test_finalize_can_complete_and_context_excludes_old_rounds_and_logs(project)
     worker(project, """
 assert 'OLD_RESULT_MUST_NOT_BE_INJECTED' not in prompt
 assert 'LOG_MUST_NOT_BE_INJECTED' not in prompt
-assert 'PREVIOUS result.md' in prompt and 'Observed the current probe' in prompt
+assert '<previous_result>' in prompt and 'Observed the current probe' in prompt
 assert 'Role: expert_finalize' in prompt
-assert 'Do not create a probe' in prompt
+assert 'Write state only' in prompt
 state.write_text((topic / 'STATE.md').read_text().replace('STATUS: IN_PROGRESS', 'STATUS: COMPLETED')
                  + '\\nEvidence supports the completion criteria.\\n')
 """)
@@ -147,8 +147,8 @@ def test_resume_reuses_absorbed_fact_and_negative_result_without_retry(project):
     cli(project, 'init', '--goal', 'Check evidence', '--max-rounds', '1')
     worker(project, """
 text = (topic / 'STATE.md').read_text()
-assert 'without counting the same observation again' in prompt
-if 'PREVIOUS result.md' in prompt and 'Unique fact: negative observation.' not in text:
+assert 'Absorb each result once' in prompt
+if '<previous_result>' in prompt and 'Unique fact: negative observation.' not in text:
     text += '\\nUnique fact: negative observation.\\n'
 state.write_text(text)
 if state != output:

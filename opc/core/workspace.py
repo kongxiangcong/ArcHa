@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 
+from . import candidates
 from .platform import lock_writer, unlock_writer
 from ..scaffold.templates import STATE, goal_template
 
@@ -76,13 +77,17 @@ class TopicWorkspace:
                 unlock_writer(fd)
             os.close(fd)
 
-    def initialize(self, goal='', max_rounds=10, template='default'):
+    def initialize(self, goal='', max_rounds=10, template='default', *, git_worktrees=False):
         if max_rounds <= 0:
             raise ValueError('MAX_ROUNDS must be a positive integer')
         goal_text = goal_template(template).format(goal=goal)
         with self.writer():
             self.path.mkdir(parents=True, exist_ok=True)
             (self.path / 'steps').mkdir(exist_ok=True)
+            if git_worktrees:
+                if not (self.path / '.git-worktrees').exists() and self.rounds():
+                    raise ValueError('enable git-worktrees before the first probe')
+                candidates.enable(self)
             defaults = json.loads((Path(__file__).parents[1] / 'scaffold/workers.json').read_text())
             files = {self.path / 'GOAL.md': goal_text,
                      self.path / 'STATE.md': STATE.format(max_rounds=max_rounds),
@@ -134,13 +139,16 @@ class TopicWorkspace:
             error = None
         runtime = activity(self)
         debug = (self.path / '.debug-probes').exists()
+        commits = list((self.path / 'steps').glob('step-*/.staging.commit'))
+        if any((commit / 'verdict.json').exists() for commit in commits):
+            action = 'apply_verdict'
         return dict(**runtime, debug_probes=debug,
                     probe_breakpoint=debug and action == 'executor' and runtime['activity'] == 'idle' and not error,
                     topic=self.topic, status=state, max_rounds=budget, error=error,
                     completed_rounds=completed, next_action=action,
-                    current_round=(len(rounds) if action in {'executor', 'expert_finalize'} or state != 'IN_PROGRESS'
+                    current_round=(len(rounds) if action in {'executor', 'expert_finalize', 'apply_verdict'} or state != 'IN_PROGRESS'
                                    else completed + 1),
-                    publishing=any((self.path / 'steps').glob('step-*/.staging.commit')))
+                    publishing=bool(commits))
 
     def resume(self, add_rounds=None):
         """Update user authorization under the caller's execution lifecycle lock."""
@@ -180,18 +188,29 @@ class TopicWorkspace:
         if state == 'IN_PROGRESS':
             if not probe.is_file() or not probe.read_text(encoding='utf-8').strip():
                 raise ValueError('Expert probe is missing or empty')
+            if (self.path / '.git-worktrees').exists():
+                candidates.mode(probe)
         else:
             probe.unlink(missing_ok=True)
         (stage / 'STATE.md').write_text(replace_state_header(text, state, max_rounds),
                                        encoding='utf-8')
+        previous = None
+        if (self.path / '.git-worktrees').exists():
+            previous = candidates.pending_review(directory, finalize=finalize, revise=revise)
+        candidates.prepare_verdict(stage, previous)
         stage.rename(directory / '.staging.commit')
         self.publish_expert(directory)
 
-    def recover(self):
+    def recover(self, *, publish=True):
         """Under the writer lock, after owned processes have ended, finish publication."""
         for directory in sorted((self.path / "steps").glob("step-*")):
-            if (directory / ".staging.commit").exists():
-                self.publish_expert(directory)
+            if publish and (directory / ".staging.commit").exists():
+                try:
+                    self.publish_expert(directory)
+                except (OSError, ValueError) as exc:
+                    # Recovery precedes creation of the new execution record.
+                    (self.path / '.last-error').write_text(str(exc), encoding='utf-8')
+                    raise
             stage = directory / ".staging.expert"
             if stage.exists():
                 shutil.rmtree(stage)
@@ -201,6 +220,12 @@ class TopicWorkspace:
 
     def publish_expert(self, directory):
         commit = directory / '.staging.commit'
+        receipt = commit / 'verdict.json'
+        if receipt.exists():
+            verdict = json.loads(receipt.read_text())
+            previous = directory.with_name(verdict.pop('round'))
+            candidates.Candidate(self, previous).apply(verdict)
+            receipt.unlink()
         for name, target in [('STATE.md', self.path / 'STATE.md'), ('probe.md', directory / 'probe.md')]:
             source = commit / name
             if source.exists():

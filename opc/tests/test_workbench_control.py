@@ -122,8 +122,8 @@ def test_http_revise_worker_and_failure_keep_current_probe(tmp_path):
         worker.write_text("""import pathlib, sys
 state, probe, topic = map(pathlib.Path, sys.argv[1:])
 text = sys.stdin.read()
-assert 'CURRENT PROBE' in text and 'Check evidence' in text
-assert 'USER DIRECTION' in text and 'Measure baseline' in text
+assert '<current_probe>' in text and 'Check evidence' in text
+assert '<user_direction>' in text and 'Measure baseline' in text
 state.write_text((topic / 'STATE.md').read_text())
 probe.write_text('Revised measurement design')
 print('Revision diagnostic', flush=True)

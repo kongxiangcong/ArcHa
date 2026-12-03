@@ -41,7 +41,7 @@ if state:
     text = pathlib.Path('.archa/topics/research/STATE.md').read_text()
     if mode == 'invalid': text = '# Exploration State\\nSTATUS: NONSENSE\\nMAX_ROUNDS: 1\\n\\n'
     path.write_text(text + '\\nAbsorbed prior evidence.\\n')
-    probe = re.search(r'write one probe to (.+?)\\. COMPLETED', prompt)
+    probe = re.search(r'write one probe to (.+)\\.', prompt)
     if probe: pathlib.Path(probe[1]).write_text('Focused probe ' + provider)
 else:
     output = re.search(r'Write complete result to (.+)\\.', prompt)[1]

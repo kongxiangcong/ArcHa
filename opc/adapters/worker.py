@@ -8,7 +8,7 @@ from .telemetry import Telemetry
 from .log_tail import LogTail
 
 
-def invoke(workspace, role, prompt, state_file, output_file, log_file):
+def invoke(workspace, role, prompt, state_file, output_file, log_file, *, workdir=None):
     spec = configuration(workspace)['expert' if role.startswith('expert') else role]
     if output_file != state_file:
         output_file.unlink(missing_ok=True)
@@ -23,7 +23,7 @@ def invoke(workspace, role, prompt, state_file, output_file, log_file):
         tail = LogTail(telemetry, spec['provider'])
         outcome, code, context = 'failed', None, None
         try:
-            command = launch(ProviderRequest(role, workspace.project, workspace.path, prompt_file,
+            command = launch(ProviderRequest(role, workdir or workspace.project, workspace.path, prompt_file,
                                              state_file, output_file, spec))
             with log_file.open('ab') as log, prompt_file.open('rb') as source:
                 with Process(command.argv, cwd=command.cwd, env={**os.environ, **command.env},
