@@ -53,6 +53,24 @@ export function Inspector({
       id="material-reader"
       ref={panel}
       tabIndex={-1}
+      onKeyDown={(e) => {
+        if (e.key !== "Tab") return;
+        const items = e.currentTarget.querySelectorAll<HTMLElement>(
+          "button:enabled, a[href]",
+        );
+        const first = items[0],
+          last = items[items.length - 1];
+        if (
+          e.shiftKey &&
+          (e.target === first || e.target === e.currentTarget)
+        ) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && e.target === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }}
       role="dialog"
       aria-label="材料检视"
       className="reader-drawer"

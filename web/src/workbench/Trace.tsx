@@ -35,6 +35,7 @@ export function Trace({
       seq = 0,
       offset = 0,
       stream: string | null = null;
+    let fileId: string | undefined;
     const cancel = poll(async () => {
       try {
         let more = true;
@@ -57,6 +58,12 @@ export function Trace({
         if (raw && logPath && active) {
           const chunk = await api.material(logPath, offset);
           if (!active) return;
+          if (offset && chunk.offset && fileId !== chunk.file_id) {
+            offset = 0;
+            setLog("");
+            return;
+          }
+          fileId = chunk.file_id;
           if (chunk.text || chunk.offset !== offset) {
             const check = await api.events(topic, step, role, seq, stream);
             if (!active || check.reset) return;

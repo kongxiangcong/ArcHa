@@ -7,7 +7,8 @@ import {
   type Node,
   type Edge,
 } from "@xyflow/react";
-import type { ReactNode } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
+
 import type { Round, TopicDetail, Role } from "../types";
 import {
   headline,
@@ -16,6 +17,12 @@ import {
   stepName,
   type Selection,
 } from "./model";
+
+const narrow = window.matchMedia("(max-width: 760px)");
+function subscribeWidth(listener: () => void) {
+  narrow.addEventListener("change", listener);
+  return () => narrow.removeEventListener("change", listener);
+}
 
 export function Canvas({
   d,
@@ -28,6 +35,10 @@ export function Canvas({
   close: () => void;
   handoff: ReactNode;
 }) {
+  const compact = useSyncExternalStore(subscribeWidth, () => narrow.matches);
+  const [measured, setMeasured] = useState<
+    Record<string, { width: number; height: number }>
+  >({});
   const nodes: Node[] = [],
     edges: Edge[] = [];
   const current = d.execution?.round || d.current_round;
@@ -120,14 +131,27 @@ export function Canvas({
       </article>
     );
   }
+  const hasHandoff = (r: Round) =>
+    r.number === current &&
+    !!(d.execution || d.probe_breakpoint || d.publishing);
+  if (compact && rounds.length)
+    return (
+      <div className="round-list" aria-label="探索轮次">
+        {rounds.map((r) => (
+          <section key={r.number} aria-label={stepName(r.number)}>
+            {card(r, false)}
+            {hasHandoff(r) && handoff}
+            {card(r, true)}
+          </section>
+        ))}
+      </div>
+    );
   rounds.forEach((r, i) => {
     const id = String(r.number),
       left = id + "-expert",
       right = id + "-executor";
     const running = d.activity === "running" && r.number === current;
-    const control =
-      r.number === current &&
-      !!(d.execution || d.probe_breakpoint || d.publishing);
+    const control = hasHandoff(r);
     const node = (
       id: string,
       x: number,
@@ -140,6 +164,8 @@ export function Canvas({
         id,
         position: { x, y },
         data: { label },
+        // Keep measured dimensions on controlled nodes across detail polls.
+        measured: measured[id],
         style: { pointerEvents: "auto" },
         sourcePosition,
         targetPosition,
@@ -160,7 +186,12 @@ export function Canvas({
       connect(id, right, running);
     } else connect(left, right, false);
     if (i) connect(rounds[i - 1].number + "-executor", left, running);
-    y += control ? 350 : 212;
+    y +=
+      Math.max(
+        measured[left]?.height ?? 150,
+        measured[right]?.height ?? 150,
+        control ? (measured[id]?.height ?? 150) : 0,
+      ) + 40;
   });
   return (
     <div className="stage">
@@ -173,6 +204,23 @@ export function Canvas({
         <ReactFlow
           nodes={nodes}
           edges={edges}
+          onNodesChange={(changes) => {
+            const sizes = changes.flatMap((c) =>
+              c.type === "dimensions" && c.dimensions
+                ? [[c.id, c.dimensions] as const]
+                : [],
+            );
+            if (sizes.length)
+              setMeasured((previous) =>
+                sizes.some(
+                  ([id, size]) =>
+                    previous[id]?.width !== size.width ||
+                    previous[id]?.height !== size.height,
+                )
+                  ? { ...previous, ...Object.fromEntries(sizes) }
+                  : previous,
+              );
+          }}
           nodesDraggable={false}
           nodesConnectable={false}
           elementsSelectable={false}

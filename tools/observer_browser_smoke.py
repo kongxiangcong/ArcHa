@@ -155,6 +155,11 @@ output.write_text('# ' + role + ' material\n\n[Original](../../../../../evidence
                 expect(page.get_by_text('此调用无结构化事件', exact=True)).to_be_visible()
                 tab('原始日志').click()
                 expect(page.get_by_label('角色原始日志')).to_have_text('legacy raw evidence')
+                for replacement in ('same-size evidence!', 'a longer replacement without events'):
+                    temp = step / '.replacement'
+                    temp.write_text(replacement)
+                    temp.replace(step / '.expert_revise.log')
+                    expect(page.get_by_label('角色原始日志')).to_have_text(replacement)
                 assert not (step / '.expert_revise.events.jsonl').exists()
                 button('Executor').click()
                 tab('动作时间线').click()
@@ -242,19 +247,34 @@ output.write_text('# ' + role + ' material\n\n[Original](../../../../../evidence
                 assert page.locator('html').get_attribute('data-theme') == 'dark'
                 page.reload()
                 expect(page.get_by_label('主题', exact=True)).to_have_value('dark')
+                zoom = page.get_by_role('button', name='Zoom In', exact=True)
+                assert zoom.evaluate('(el) => getComputedStyle(el).backgroundColor === getComputedStyle(document.querySelector("select")).backgroundColor')
                 page.set_viewport_size({'width': 390, 'height': 844})
+                expect(page.get_by_label('探索轮次', exact=True)).to_be_visible()
+                assert button('Step 01 Expert 动作时间线').bounding_box()['height'] >= 44
+                button('专题导航').click()
+                page.keyboard.press('Escape')
+                expect(button('专题导航')).to_be_focused()
+                expect(button('专题导航')).to_have_attribute('aria-expanded', 'false')
                 page.get_by_role('button', name='专题导航', exact=True).click()
                 expect(page.get_by_label('专题导航', exact=True)).to_be_visible()
                 page.emulate_media(reduced_motion='reduce')
                 page.get_by_role('button', name='GOAL.md', exact=False).click()
                 assert page.get_by_role('dialog').evaluate('(el) => el.getBoundingClientRect().width') <= 390
                 assert page.get_by_role('dialog').evaluate('(el) => getComputedStyle(el).transitionDuration') == '0s'
+                page.keyboard.press('Shift+Tab')
+                assert page.get_by_role('dialog').evaluate('el => el.contains(document.activeElement)')
+                page.keyboard.press('Tab')
+                expect(button('关闭材料')).to_be_focused()
                 page.keyboard.press('Escape')
+                expect(button('专题导航')).to_be_focused()
                 expect(page.get_by_role('dialog')).to_have_count(0)
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 page.reload()
                 page.keyboard.press('Tab')
                 assert page.evaluate('document.activeElement.tagName') == 'A'
+                page.keyboard.press('Enter')
+                expect(page.get_by_role('main')).to_be_focused()
                 assert page.get_by_role('button', name='暂停').count() == 0
                 # A second topic exercises actual controls and Worker subprocesses.
                 subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'skills/archa-discuss/scripts/initialize.py'), '--project', str(root)], check=True, capture_output=True)
@@ -274,6 +294,7 @@ if 'Role: expert_revise' in text:
     sys.exit(0)
 if role == 'expert':
     state.write_text((topic / 'STATE.md').read_text())
+    if state == output: sys.exit(0)
     output.write_text('# Hypothesis and evidence\n\nHypothesis: float conversion loses integer precision.\n\nEvidence: baseline input 9007199254740993 produced 9007199254740992.\n\n## Probe design\n\nMeasure the exact integer sum.')
 else:
     expected = 'Measure negative integer sums.' if 'step-01' in output.parts else 'Measure the exact integer sum.'
@@ -344,6 +365,33 @@ else:
                 expect(button('Step 03 探针')).to_contain_text('Hypothesis and evidence', timeout=10000)
                 button('反馈修订').click()
                 expect(page.get_by_label('当前探针方向意见', exact=True)).to_have_value('')
+                page.get_by_label('当前探针方向意见').fill('Keep this draft across screen sizes')
+                page.set_viewport_size({'width': 390, 'height': 844})
+                expect(page.get_by_label('探索轮次', exact=True)).to_be_visible()
+                expect(page.get_by_label('当前探针方向意见')).to_have_value('Keep this draft across screen sizes')
+                assert button('批准继续').bounding_box()['height'] >= 44
+                assert button('Step 03 探针').locator('strong').evaluate('el => el.getBoundingClientRect().height') >= 16
+                assert page.get_by_label('当前探针方向意见').bounding_box()['height'] >= 44
+                page.set_viewport_size({'width': 1280, 'height': 800})
+                flow = page.locator('.react-flow')
+                expect(flow).to_be_visible()
+                assert page.locator('.lanes').evaluate('(el) => el.getBoundingClientRect().bottom <= document.querySelector(".react-flow").getBoundingClientRect().top')
+                for n in (1, 2):
+                    previous = flow.locator(f'.react-flow__node[data-id="{n}-executor"]').bounding_box()
+                    following = flow.locator(f'.react-flow__node[data-id="{n+1}-expert"]').bounding_box()
+                    assert previous['y'] + previous['height'] < following['y']
+                # An interrupted publication is recoverable under the backend writer lock.
+                commit = root / '.archa/topics/debug/steps/step-03/.staging.commit'
+                commit.mkdir()
+                (commit / 'probe.md').write_text('Measure the exact integer sum.')
+                expect(summary).to_contain_text('发布中')
+                expect(button('批准继续')).to_be_disabled()
+                expect(button('反馈修订')).to_be_disabled()
+                expect(page.get_by_label('追加轮数')).to_be_disabled()
+                button('恢复未完成的发布并继续').click()
+                expect(summary).to_contain_text('轮数耗尽', timeout=10000)
+                assert page.request.get(endpoint).json()['error'] is None
+                assert not commit.exists()
                 # Switch topics and inspect budget controls on the exhausted demo topic.
                 page.get_by_role('navigation', name='探索专题列表').get_by_role('button', name='evidence-demo').click()
                 expect(page).to_have_url(origin + '/?topic=evidence-demo')

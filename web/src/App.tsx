@@ -62,7 +62,9 @@ function Workbench({
   const opener = useRef<HTMLElement | null>(null);
   const a = useActions(d, refresh);
   function open(s: Selection) {
-    opener.current = document.activeElement as HTMLElement;
+    opener.current = navOpen
+      ? document.querySelector(".nav-toggle")
+      : (document.activeElement as HTMLElement);
     setSelection(s);
     hideNav();
   }
@@ -120,7 +122,7 @@ function Workbench({
         </section>
         {writable && <TopicControls d={d} a={a} />}
       </aside>
-      <main id="main">
+      <main id="main" tabIndex={-1}>
         <div className="headline">
           <div>
             <small>探索专题</small>
@@ -173,6 +175,17 @@ export default function App() {
   const [readError, setReadError] = useState("");
   const [revision, refresh] = useState(0);
   const [navOpen, setNavOpen] = useState(false);
+  useEffect(() => {
+    if (!navOpen) return;
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setNavOpen(false);
+        document.querySelector<HTMLButtonElement>(".nav-toggle")?.focus();
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [navOpen]);
   const [theme, setTheme] = useState(
     localStorage.getItem("archa-theme") || "system",
   );
@@ -304,7 +317,19 @@ export default function App() {
             >
               {nav}
             </aside>
-            <main id="main">
+            <main
+              id="main"
+              tabIndex={-1}
+              ref={(loading) => {
+                if (!loading) return;
+                return () => {
+                  if (document.activeElement === loading)
+                    queueMicrotask(() =>
+                      document.getElementById("main")?.focus(),
+                    );
+                };
+              }}
+            >
               <p className="empty">
                 {readError
                   ? "专题读取失败"

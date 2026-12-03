@@ -321,19 +321,21 @@ main {
   border-bottom: 1px solid var(--line);
 }
 .stage {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
   position: relative;
 }
+.stage > .react-flow {
+  flex: 1;
+  min-height: 0;
+}
 .lanes {
-  position: absolute;
-  top: 12px;
-  left: 4%;
-  right: 4%;
+  padding: 8px 4%;
   display: flex;
   justify-content: space-around;
   gap: 5px;
-  z-index: 4;
   pointer-events: none;
 }
 .lanes span {
@@ -508,4 +510,44 @@ main {
 .empty-stage {
   position: absolute;
   inset: 0;
+}
+
+.stage {
+  --xy-controls-button-background-color: var(--raised);
+  --xy-controls-button-background-color-hover: var(--accent-soft);
+  --xy-controls-button-color: var(--ink);
+  --xy-controls-button-color-hover: var(--accent);
+  --xy-controls-button-border-color: var(--line);
+}
+.round-list {
+  overflow-y: auto;
+  padding: 12px;
+}
+.round-list section {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+.round-list article,
+.round-list .handoff {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  background: var(--raised);
+  padding: 12px;
+}
+.round-list .executor {
+  border-left-color: var(--blue);
+  margin-left: 12px;
+}
+.round-list .handoff {
+  border-left-color: var(--warn);
+  margin-left: 6px;
+}
+.round-list button,
+.round-list textarea {
+  min-height: 44px;
+}
+.round-list .trace-link {
+  font-size: 14px;
 }

@@ -50,6 +50,7 @@ export type Overview = {
   topics: Topic[];
 };
 export type Content = {
+  file_id?: string;
   path: string;
   text: string;
   offset: number;

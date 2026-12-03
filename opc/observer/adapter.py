@@ -163,7 +163,8 @@ class ObserverAdapter:
         candidate = self.readable_path(path)
         relative = candidate.relative_to(self.root)
         with candidate.open('rb') as stream:
-            if offset > os.fstat(stream.fileno()).st_size:
+            stat = os.fstat(stream.fileno())
+            if offset > stat.st_size:
                 offset = 0  # A new invocation can replace this role's log.
             stream.seek(offset)
             chunk = stream.read(limit)
@@ -178,4 +179,5 @@ class ObserverAdapter:
             more = bool(stream.read(1))
         pending = decoder.getstate()[0]
         return dict(path=relative.as_posix(), text=text,
+                    **({'file_id': f'{stat.st_dev}:{stat.st_ino}'} if candidate.suffix == '.log' else {}),
                     offset=offset, next_offset=offset + len(chunk) - len(pending), more=more or bool(pending))
