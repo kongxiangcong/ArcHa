@@ -1,5 +1,5 @@
 """Control behavior through deployed CLI and real concurrent processes."""
-from opc.tests.worker_fixture import custom
+from opc.tests.worker_fixture import attempt_file, custom
 import json
 import os
 import subprocess
@@ -36,6 +36,24 @@ def wait_running(project):
     raise AssertionError('worker did not start')
 
 
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux kernel lock observation')
+def test_status_does_not_take_the_writer_lock(project):
+    cli(project, 'init', '--goal', 'Check evidence')
+    code = '''
+import fcntl, sys
+sys.path.insert(0, sys.argv[1])
+from opc.cli import main
+def refuse(*args):
+    raise AssertionError('observer attempted to take the writer lock')
+fcntl.flock = refuse
+raise SystemExit(main(['status', '-p', sys.argv[2], '--topic', 'research']))
+'''
+    status = subprocess.run([sys.executable, '-c', code, str(project / '.archa/runtime'), str(project)],
+                            capture_output=True, text=True)
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)['activity'] == 'idle'
+
+
 def test_stop_waits_then_edit_pending_probe_and_retry(project):
     long_executor(project)
     process = start(project, command='run')
@@ -46,7 +64,7 @@ def test_stop_waits_then_edit_pending_probe_and_retry(project):
         process.communicate(timeout=5)
         assert process.returncode != 0
         assert cli(project, 'stop')['activity'] == 'idle'
-        assert 'running now' in (project / '.archa/topics/research/steps/step-01/.executor.log').read_text()
+        assert 'running now' in attempt_file(project / '.archa/topics/research/steps/step-01', 'executor', 'worker.log').read_text()
         probe = project / '.archa/topics/research/steps/step-01/probe.md'
         probe.write_text('Human corrected question')
         scripted(project)
@@ -84,10 +102,17 @@ def test_competing_topics_and_stale_stop_do_not_affect_new_execution(project):
     cli(project, 'init', '--topic', 'other', '--goal', 'Other question')
     process = start(project)
     try:
-        first = wait_running(project)['execution']['id']
+        running = wait_running(project)
+        first = running['execution']['id']
+        assert running['activity'] == 'running'
+        assert running['execution_lock_held'] and running['active_topic'] == 'research'
         assert 'lock is held' in cli(project, 'step', ok=False)
         assert 'lock is held' in cli(project, 'step', '--topic', 'other', ok=False)
-        assert cli(project, 'stop', '--topic', 'other')['activity'] == 'idle'
+        other = cli(project, 'status', '--topic', 'other')
+        assert other['activity'] == 'other_topic'
+        assert other['execution_lock_held'] and other['active_topic'] == 'research'
+        assert other['execution'] is None
+        assert cli(project, 'stop', '--topic', 'other')['activity'] == 'other_topic'
         assert process.poll() is None
         cli(project, 'stop')
         process.communicate(timeout=5)

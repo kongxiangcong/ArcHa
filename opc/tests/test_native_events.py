@@ -2,9 +2,12 @@
 import json
 from pathlib import Path
 import pytest
+pytest.importorskip('fastapi')
+pytest.importorskip('httpx')
 from fastapi.testclient import TestClient
 from opc.observer.api import create_app
-from opc.tests.test_topic_cli import cli, project
+from opc.tests.test_topic_cli import TELEMETRY_WRITE_FAULT, cli, faulted_step, project
+from opc.tests.worker_fixture import attempt_file
 from opc.tests.test_dsh_provider import providers
 
 
@@ -33,7 +36,7 @@ mode = os.environ.get''')
     assert 'inputTokens' in events[3]['detail']
     assert events[-1]['title'] == 'completed'
     assert [e['seq'] for e in events] == list(range(1, 6))
-    assert 'plain text' in (topic / 'steps/step-01/.expert.log').read_text()
+    assert 'plain text' in attempt_file(topic / 'steps/step-01', 'expert', 'worker.log').read_text()
 
 
 def test_codex_live_partial_unicode_and_final_tail(project, monkeypatch):
@@ -98,13 +101,12 @@ def test_unwritable_events_still_publish_native_probe(project, monkeypatch):
     (topic / 'GOAL.md').write_text('Evidence\n' + 'x' * 132000)
     providers(project, monkeypatch, 'dsh')
     step = topic / 'steps/step-01'
-    step.mkdir()
-    (step / '.expert.events.jsonl').mkdir()
-    assert cli(project, 'step')['next_action'] == 'executor'
+    result = faulted_step(project, TELEMETRY_WRITE_FAULT)
+    assert result.returncode == 0, result.stderr
     with TestClient(create_app(project)) as client:
         trace = client.get('/api/observer/v1/topics/research/steps/1/events', params={'role':'expert'}).json()
     assert trace['events'] == [] and 'Telemetry incomplete' in trace['diagnostic']
-    assert 'Diagnostic only' in (step / '.expert.log').read_text()
+    assert 'Diagnostic only' in attempt_file(step, 'expert', 'worker.log').read_text()
     assert (step / 'probe.md').is_file()
 
 
@@ -114,7 +116,7 @@ def test_native_tool_rows_append_in_open_browser(project, monkeypatch):
     import sys
     import threading
     import time
-    import uvicorn
+    uvicorn = pytest.importorskip('uvicorn')
     playwright_api = pytest.importorskip('playwright.sync_api')
     sync_playwright, expect = playwright_api.sync_playwright, playwright_api.expect
     if not (Path(__file__).parents[1] / 'observer/static/index.html').is_file():
@@ -175,9 +177,10 @@ def test_custom_native_looking_json_stays_raw(project):
     import sys
     cli(project, 'init', '--goal', 'Evidence')
     script = project / 'custom.py'
-    script.write_text('''import pathlib, sys
+    script.write_text('''import json, pathlib, sys
 state, output = map(pathlib.Path, sys.argv[1:])
-state.write_text(pathlib.Path('.archa/topics/research/STATE.md').read_text())
+state.write_text('Initial observations')
+state.with_name('decision.json').write_text(json.dumps({'status': 'IN_PROGRESS'}))
 output.write_text('A valid probe')
 print('{"type":"tool_call","callId":"fake","tool":"invented","input":{}}')
 ''')
@@ -187,4 +190,4 @@ print('{"type":"tool_call","callId":"fake","tool":"invented","input":{}}')
     with TestClient(create_app(project)) as client:
         trace = client.get('/api/observer/v1/topics/research/steps/1/events', params={'role':'expert'}).json()
     assert [e['kind'] for e in trace['events']] == ['lifecycle', 'lifecycle']
-    assert 'invented' in (project / '.archa/topics/research/steps/step-01/.expert.log').read_text()
+    assert 'invented' in attempt_file(project / '.archa/topics/research/steps/step-01', 'expert', 'worker.log').read_text()

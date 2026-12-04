@@ -5,7 +5,36 @@ import os
 import re
 from pathlib import Path
 
-from ..core.workspace import TopicWorkspace
+from ..core.attempts import ATTEMPT_NAME, DRAFTS, attempt_paths
+from ..core.workspace import RESULT_COMMIT, TopicWorkspace, publication_review
+
+
+ROLES = ('expert', 'executor', 'expert_finalize', 'expert_revise')
+ATTEMPT_MATERIALS = {'prompt.md', 'worker.log', 'worker.events.jsonl', 'receipt.json'}
+
+
+def attempt_material(parts):
+    if (len(parts) < 8 or parts[3] != 'steps' or not re.fullmatch(r'step-\d{2,}', parts[4])
+            or parts[5] != '.attempts' or not ATTEMPT_NAME.fullmatch(parts[6])):
+        return False
+    tail = parts[7:]
+    return ((len(tail) == 1 and tail[0] in ATTEMPT_MATERIALS)
+            or (len(tail) == 2 and tail[0] == 'drafts' and tail[1] in DRAFTS))
+
+
+def unpublished_materials(workspace, marker):
+    if marker is None:
+        return set()
+    directory = marker.parent
+    if marker.name == RESULT_COMMIT:
+        return {directory / name for name in ('outcome.json', 'result.md', 'candidate.json', 'candidate.patch')}
+    hidden = {workspace.path / 'STATE.md'}
+    if not (directory / 'result.md').exists():
+        hidden.add(directory / 'probe.md')
+    review = publication_review(marker)
+    if review:
+        hidden.update({review / 'decision.json', review / 'candidate.json'})
+    return hidden
 
 
 def excerpt(text, title=""):
@@ -73,22 +102,53 @@ class ObserverAdapter:
 
     def detail(self, topic):
         workspace = self.workspace(topic)
+        while True:
+            marker = workspace.prepared_publication()
+            detail = self._detail(workspace, unpublished_materials(workspace, marker))
+            if marker == workspace.prepared_publication():
+                return detail
+
+    def _detail(self, workspace, unpublished):
         value = workspace.status()
         rounds = []
         for directory in sorted((workspace.path / 'steps').iterdir()):
             number = int(directory.name[5:])
             materials = [self.material(path) for path in sorted(directory.iterdir())
-                         if path.is_file() and not path.name.startswith('.')]
-            logs = [{'role': role, **self.material(directory / f'.{role}.log')}
-                    for role in ('expert', 'executor', 'expert_finalize', 'expert_revise')
-                    if (directory / f'.{role}.log').is_file()]
-            rounds.append(dict(number=number, completed=(directory / 'result.md').exists(),
-                               materials=materials, logs=logs))
+                         if path not in unpublished and path.is_file() and not path.name.startswith('.')]
+            attempts = [self.attempt(path) for path in attempt_paths(directory)
+                        if (path / 'receipt.json').is_file()]
+            latest = {item['role']: item for item in attempts}
+            logs = []
+            for role in ROLES:
+                if role in latest:
+                    logs.append({'role': role, **latest[role]['log']})
+                elif (directory / f'.{role}.log').is_file():
+                    logs.append({'role': role, **self.material(directory / f'.{role}.log')})
+            result = directory / 'result.md'
+            rounds.append(dict(number=number, completed=result not in unpublished and result.exists(),
+                               materials=materials, logs=logs, attempts=attempts,
+                               latest_attempt=attempts[-1]['id'] if attempts else None))
         pending = next((item for item in rounds if item['number'] == value['current_round'] and not item['completed']), None)
         current_probe = next((item for item in pending['materials'] if item['name'] == 'probe.md'), None) if pending else None
         return dict(**value, current_probe=current_probe, rounds=sorted(rounds, key=lambda item: item['number']),
                     materials=[self.material(workspace.path / name) for name in ('GOAL.md', 'STATE.md', 'PROGRESS_LOG.md')
-                               if (workspace.path / name).is_file()])
+                               if (workspace.path / name).is_file() and workspace.path / name not in unpublished])
+
+    def attempt(self, path):
+        def reference(file):
+            return dict(name=file.name, path=file.relative_to(self.root).as_posix())
+
+        receipt = self.readable_path((path / 'receipt.json').relative_to(self.root))
+        data = json.loads(receipt.read_text(encoding='utf-8'))
+        events = path / 'worker.events.jsonl'
+        return dict(
+            id=path.name, role=path.name.split('-', 1)[1], repair=data['repair'],
+            prompt=reference(path / 'prompt.md'), log=reference(path / 'worker.log'),
+            trace=reference(events) if events.is_file() else None, receipt=reference(receipt),
+            drafts=[reference(path / 'drafts' / name) for name in DRAFTS
+                    if (path / 'drafts' / name).is_file()],
+            published=[reference(self.root / material) for material in data['publication'].get('materials', [])],
+        )
 
     def material(self, path):
         return dict(name=path.name, path=path.relative_to(self.root).as_posix(),
@@ -103,21 +163,28 @@ class ObserverAdapter:
             raise ObserverError(403, 'outside_material_roots', 'Private runtime files are not materials')
         if relative.parts[0] == '.archa':
             hidden = [part for part in relative.parts[1:] if part.startswith('.')]
-            allowed = {f'.{role}.events.jsonl' for role in ('expert', 'executor', 'expert_revise', 'expert_finalize')} if events else set()
-            if hidden and (len(hidden) != 1 or hidden[0] not in allowed | {'.expert.log', '.executor.log', '.expert_finalize.log', '.expert_revise.log'}):
+            allowed = {f'.{role}.log' for role in ROLES}
+            if events:
+                allowed.update(f'.{role}.events.jsonl' for role in ROLES)
+            legacy = len(hidden) == 1 and hidden[0] in allowed
+            if hidden and not (legacy or attempt_material(relative.parts)):
                 raise ObserverError(403, 'outside_material_roots', 'Unpublished runtime files are not materials')
         if not candidate.is_file():
             raise ObserverError(404, 'not_found', 'Material not found')
         return candidate
 
-    def events(self, topic, step, role, after_seq=0, stream=None):
+    def events(self, topic, step, role, after_seq=0, stream=None, attempt=None):
         workspace = self.workspace(topic)
         directory = workspace.path / 'steps' / f'step-{step:02d}'
         if step < 1 or not directory.is_dir():
             raise ObserverError(404, 'not_found', 'Round not found')
-        path = directory / f'.{role}.events.jsonl'
+        archived = next((path for path in reversed(attempt_paths(directory, role))
+                         if (attempt is None or path.name == attempt) and (path / 'receipt.json').is_file()), None)
+        if attempt is not None and archived is None:
+            raise ObserverError(404, 'not_found', 'Attempt not found')
+        path = archived / 'worker.events.jsonl' if archived else directory / f'.{role}.events.jsonl'
+        log = archived / 'worker.log' if archived else directory / f'.{role}.log'
         diagnostic = None
-        log = directory / f'.{role}.log'
         if log.exists():
             log = self.readable_path(log.relative_to(self.root))
             with log.open('rb') as source:
@@ -162,6 +229,13 @@ class ObserverAdapter:
     def content(self, path, offset=0, limit=262144):
         candidate = self.readable_path(path)
         relative = candidate.relative_to(self.root)
+        workspace = None
+        if (relative.parts[:2] == ('.archa', 'topics') and len(relative.parts) >= 4
+                and relative.name in {'STATE.md', 'probe.md', 'result.md', 'outcome.json',
+                                      'decision.json', 'candidate.json', 'candidate.patch'}):
+            workspace = TopicWorkspace(self.root, relative.parts[2])
+            if candidate in unpublished_materials(workspace, workspace.prepared_publication()):
+                raise ObserverError(404, 'not_found', 'Material publication is pending')
         with candidate.open('rb') as stream:
             stat = os.fstat(stream.fileno())
             if offset > stat.st_size:
@@ -177,6 +251,8 @@ class ObserverAdapter:
                 chunk += extra
                 text += decoder.decode(extra, final=False)
             more = bool(stream.read(1))
+        if workspace and candidate in unpublished_materials(workspace, workspace.prepared_publication()):
+            raise ObserverError(404, 'not_found', 'Material publication is pending')
         pending = decoder.getstate()[0]
         return dict(path=relative.as_posix(), text=text,
                     **({'file_id': f'{stat.st_dev}:{stat.st_ino}'} if candidate.suffix == '.log' else {}),

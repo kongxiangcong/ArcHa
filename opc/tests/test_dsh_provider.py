@@ -5,7 +5,8 @@ import sys
 
 import pytest
 
-from opc.tests.test_topic_cli import cli, project
+from opc.tests.test_topic_cli import cli, faulted_step, project
+from opc.tests.worker_fixture import attempt_file
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX executable fixture")
 
@@ -28,24 +29,28 @@ if provider == 'dsh':
     else:
         assert '--patch' not in sys.argv
 prompt = sys.stdin.read()
-assert len(prompt.encode()) > 131072
 role = prompt.splitlines()[0].removeprefix('Role: ')
 print(json.dumps({'type': 'final', 'text': 'Diagnostic only', 'provider': provider, 'role': role}), flush=True)
 mode = os.environ.get('FAILURE', '')
+if mode == 'invalid' and 'repair delivery' in prompt:
+    sys.exit(0)
+assert len(prompt.encode()) > 131072
 if mode == 'exit': sys.exit(7)
 if mode == 'missing': sys.exit(0)
 if mode == 'timeout': time.sleep(10)
-state = re.search(r'Write complete state to (.+)\\.', prompt)
+state = re.search(r'Write the cognitive body to (.+?)\\. ArcHa', prompt)
 if state:
     path = pathlib.Path(state[1])
-    text = pathlib.Path('.archa/topics/research/STATE.md').read_text()
-    if mode == 'invalid': text = '# Exploration State\\nSTATUS: NONSENSE\\nMAX_ROUNDS: 1\\n\\n'
+    text = pathlib.Path('.archa/topics/research/STATE.md').read_text().partition('\\n\\n')[2]
     path.write_text(text + '\\nAbsorbed prior evidence.\\n')
+    status = 'NONSENSE' if mode == 'invalid' else 'IN_PROGRESS'
+    path.with_name('decision.json').write_text(json.dumps({'status': status}))
     probe = re.search(r'write one probe to (.+)\\.', prompt)
     if probe: pathlib.Path(probe[1]).write_text('Focused probe ' + provider)
 else:
-    output = re.search(r'Write complete result to (.+)\\.', prompt)[1]
-    pathlib.Path(output).write_text('Observation from ' + provider)
+    output = pathlib.Path(re.search(r'Write the result to (.+?)\\. Write ', prompt)[1])
+    output.write_text('Observation from ' + provider)
+    output.with_name('outcome.json').write_text(json.dumps({'kind': 'diagnostic'}))
 '''
     for name in ('codex', 'dsh'):
         path = binary / name
@@ -71,20 +76,20 @@ def test_cross_provider_long_stdin_revise_finalize_and_switch(project, monkeypat
     original = (topic / 'steps/step-01/result.md').read_bytes()
     assert cli(project, 'step')['status'] == 'BUDGET_EXHAUSTED'
     for role in ('expert', 'expert_revise', 'expert_finalize'):
-        log = (topic / 'steps/step-01' / ('.' + role + '.log')).read_text()
+        log = attempt_file(topic / 'steps/step-01', role, 'worker.log').read_text()
         assert json.loads(log)['provider'] == expert
     providers(project, monkeypatch, 'codex' if expert == 'dsh' else 'dsh', model='')
     assert cli(project, 'resume', '--add-rounds', '1')['completed_rounds'] == 1
     assert cli(project, 'step')['completed_rounds'] == 2
     assert (topic / 'steps/step-01/result.md').read_bytes() == original
     assert 'Absorbed prior evidence.' in (topic / 'STATE.md').read_text()
-    assert not list(topic.rglob('*.prompt.md'))
+    assert len(attempt_file(topic / 'steps/step-01', 'expert', 'prompt.md').read_bytes()) > 131072
     assert not list(topic.rglob('*.provider.yml'))
     assert not list(topic.rglob('*.provider.mjs'))
 
 
 @pytest.mark.parametrize(('failure', 'message'), [('exit', 'code 7'), ('missing', 'missing'),
-                                                  ('invalid', 'invalid STATUS'), ('timeout', 'timed out')])
+                                                  ('invalid', 'invalid status'), ('timeout', 'timed out')])
 def test_dsh_failures_preserve_state_and_recover(project, monkeypatch, failure, message):
     cli(project, 'init', '--goal', 'Evidence')
     topic = project / '.archa/topics/research'
@@ -100,7 +105,7 @@ def test_dsh_failures_preserve_state_and_recover(project, monkeypatch, failure, 
     assert not (topic / 'steps/step-01/probe.md').exists()
     assert not list(topic.rglob('*.provider.yml'))
     assert not list(topic.rglob('*.provider.mjs'))
-    assert 'Diagnostic only' in (topic / 'steps/step-01/.expert.log').read_text()
+    assert 'Diagnostic only' in attempt_file(topic / 'steps/step-01', 'expert', 'worker.log').read_text()
     providers(project, monkeypatch, 'dsh')
     assert cli(project, 'step')['next_action'] == 'executor'
 
@@ -143,20 +148,24 @@ def test_native_dsh_override_preserves_provider_and_effort(project, monkeypatch)
         'executor': {'provider': 'codex'}}))
     assert 'code 1' in cli(project, 'step', ok=False)
     topic = project / '.archa/topics/research'
-    log = (topic / 'steps/step-01/.expert.log').read_text()
+    log = attempt_file(topic / 'steps/step-01', 'expert', 'worker.log').read_text()
     assert 'a task is required' in log, log
     assert 'MODEL_CONFIG_NOT_PRESERVED' not in log
     assert not list(topic.rglob('*.provider.*'))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux /dev/full write failure")
 def test_dsh_patch_write_failure_cleans_up_and_preserves_error(project, monkeypatch):
     cli(project, 'init', '--goal', 'Evidence')
     providers(project, monkeypatch, 'dsh')
     topic = project / '.archa/topics/research'
     step = topic / 'steps/step-01'
-    step.mkdir(parents=True, exist_ok=True)
-    (step / '.expert.prompt.provider.yml').symlink_to('/dev/full')
-    assert 'No space left on device' in cli(project, 'step', ok=False)
+    result = faulted_step(project, """write_text = pathlib.Path.write_text
+def patch_write(path, *args, **kwargs):
+    if path.name == '.dsh.provider.yml':
+        raise OSError('No space left on device')
+    return write_text(path, *args, **kwargs)
+pathlib.Path.write_text = patch_write
+""")
+    assert result.returncode != 0 and 'No space left on device' in result.stderr
     assert not list(topic.rglob('*.provider.*'))
     assert not (step / 'probe.md').exists()

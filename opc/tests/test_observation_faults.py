@@ -6,10 +6,9 @@ import time
 
 import pytest
 
-from fastapi.testclient import TestClient
-from opc.observer.api import create_app
 from opc.tests.test_topic_cli import cli, project
 from opc.tests.test_dsh_provider import providers
+from opc.tests.worker_fixture import attempt_file
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process and resource-limit fault acceptance")
 
@@ -25,9 +24,13 @@ def native_project(project, monkeypatch, payload):
 
 
 def test_overlong_line_diagnostic_survives_later_output_and_probe_commits(project, monkeypatch):
+    pytest.importorskip('httpx')
+    TestClient = pytest.importorskip('fastapi.testclient').TestClient
+    from opc.observer.api import create_app
+
     topic = native_project(project, monkeypatch, '''os.write(1, b'LONG:' + b'x' * (2 * 1024 * 1024))
 # Wait on the public event file before writing enough output to bury its diagnosis.
-events = pathlib.Path('.archa/topics/research/steps/step-01/.expert.events.jsonl')
+events = next(pathlib.Path('.archa/topics/research/steps/step-01/.attempts').glob('*-expert/worker.events.jsonl'))
 deadline = time.monotonic() + 10
 while 'Trace incomplete' not in events.read_text():
     assert time.monotonic() < deadline
@@ -35,14 +38,15 @@ while 'Trace incomplete' not in events.read_text():
 os.write(2, b'\\n' + b'plain later output\\n' * 100000)''')
     assert cli(project, 'step')['next_action'] == 'executor'
     step = topic / 'steps/step-01'
-    raw = (step / '.expert.log').read_bytes()
+    log = attempt_file(step, 'expert', 'worker.log')
+    raw = log.read_bytes()
     assert b'LONG:' + b'x' * (2 * 1024 * 1024) in raw
     assert (step / 'probe.md').read_text() == 'Focused probe dsh'
     with TestClient(create_app(project)) as client:
         trace = client.get('/api/observer/v1/topics/research/steps/1/events', params={'role':'expert'}).json()
         assert '1 MiB' in (trace['diagnostic'] or '')
         assert trace['events'][-1]['title'] == 'completed'
-        path = '.archa/topics/research/steps/step-01/.expert.log'
+        path = log.relative_to(project).as_posix()
         first = client.get('/api/observer/v1/materials', params={'path':path, 'limit':4096}).json()
         second = client.get('/api/observer/v1/materials', params={'path':path, 'offset':first['next_offset'], 'limit':4096}).json()
         assert first['more'] and second['more']
@@ -53,7 +57,7 @@ def test_independent_results_use_native_call_id_without_retaining_calls(project,
     topic = native_project(project, monkeypatch, '''print(json.dumps({'type':'tool_call','callId':'request-7','tool':'shell','input':{}}), flush=True)
 print(json.dumps({'type':'tool_result','callId':'request-7','status':'completed','result':'done'}), flush=True)''')
     cli(project, 'step')
-    events = [json.loads(line) for line in (topic / 'steps/step-01/.expert.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(topic / 'steps/step-01', 'expert', 'worker.events.jsonl').read_text().splitlines()]
     assert events[2]['title'] == 'request-7 ended'
 
 
@@ -64,10 +68,10 @@ for _ in range(1000): os.write(1, event * 1000)''')
     assert cli(project, 'step')['next_action'] == 'executor'
     assert time.monotonic() - started < 8
     assert (topic / 'steps/step-01/probe.md').is_file()
-    with TestClient(create_app(project)) as client:
-        trace = client.get('/api/observer/v1/topics/research/steps/1/events', params={'role':'expert'}).json()
-        assert 'finalization budget' in trace['diagnostic']
-    assert (topic / 'steps/step-01/.expert.log').stat().st_size > 60_000_000
+    step = topic / 'steps/step-01'
+    events = attempt_file(step, 'expert', 'worker.events.jsonl')
+    assert 'finalization budget' in events.read_text()
+    assert attempt_file(step, 'expert', 'worker.log').stat().st_size > 60_000_000
 
 
 FLOOD = '''import subprocess
@@ -120,13 +124,16 @@ def test_flood_stop_timeout_reaps_descendants_and_retry_is_clean(project, monkey
         assert ('interrupted' if control == 'stop' else 'timed out') in error.decode()
         assert_descendant_ended(project)
         assert not (topic / 'steps/step-01/probe.md').exists()
-        old = (topic / 'steps/step-01/.expert.events.jsonl').read_text().splitlines()[0]
+        step = topic / 'steps/step-01'
+        old_path = attempt_file(step, 'expert', 'worker.events.jsonl')
+        old = old_path.read_text()
         providers(project, monkeypatch, 'dsh')
         assert cli(project, 'step')['next_action'] == 'executor'
-        events = (topic / 'steps/step-01/.expert.events.jsonl').read_text().splitlines()
-        assert events[0] != old
+        events = attempt_file(step, 'expert', 'worker.events.jsonl').read_text().splitlines()
+        assert events[0] != old.splitlines()[0]
+        assert old_path.read_text() == old
         assert [json.loads(e)['title'] for e in events] == ['started', 'completed']
-        assert 'flood' not in (topic / 'steps/step-01/.expert.log').read_text()
+        assert 'flood' not in attempt_file(step, 'expert', 'worker.log').read_text()
     finally:
         if process.poll() is None:
             cli(project, 'stop')
@@ -136,9 +143,12 @@ def test_flood_stop_timeout_reaps_descendants_and_retry_is_clean(project, monkey
 def test_browser_flood_stop_and_fault_retry_preserve_reading(project, monkeypatch):
     import socket
     import threading
-    import uvicorn
     from pathlib import Path
+    pytest.importorskip('fastapi')
+    uvicorn = pytest.importorskip('uvicorn')
     playwright = pytest.importorskip('playwright.sync_api')
+    from opc.observer.api import create_app
+
     if not (Path(__file__).parents[1] / 'observer/static/index.html').exists():
         pytest.skip('build web before browser acceptance')
     topic = native_project(project, monkeypatch, FLOOD)
@@ -196,14 +206,13 @@ for n in range(40):
     result = subprocess.run([sys.executable, str(project / '.archa/archa.py'), 'step', '-p', str(project), '--topic', 'research'], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert 'File too large' in result.stderr
-    assert (topic / 'steps/step-01/probe.md').exists()
-    with TestClient(create_app(project)) as client:
-        trace = client.get('/api/observer/v1/topics/research/steps/1/events', params={'role':'expert'}).json()
-        assert 'File too large' in trace['diagnostic']
+    step = topic / 'steps/step-01'
+    assert (step / 'probe.md').exists()
+    assert 'File too large' in attempt_file(step, 'expert', 'worker.log').read_text()
 
 
 def test_unwritable_raw_diagnostic_exposes_error_without_claiming_saved(project, monkeypatch):
-    topic = native_project(project, monkeypatch, '''raw = pathlib.Path('.archa/topics/research/steps/step-01/.expert.log')
+    topic = native_project(project, monkeypatch, '''raw = next(pathlib.Path('.archa/topics/research/steps/step-01/.attempts').glob('*-expert/worker.log'))
 raw.unlink()
 raw.mkdir()
 print('{"type":"tool_call"}', flush=True)''')

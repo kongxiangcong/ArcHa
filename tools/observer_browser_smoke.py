@@ -55,7 +55,10 @@ print(role + ' live stderr', file=sys.stderr, flush=True)
 while not (root / ('release-' + role)).exists(): time.sleep(.05)
 if role == 'expert_finalize': sys.exit(9)
 if role == 'expert':
-    state.write_text((root / '.archa/topics/research/STATE.md').read_text() + '\nCurrent evidence remains uncertain.\n')
+    state.write_text('Current evidence remains uncertain.\n')
+    (state.parent / 'decision.json').write_text('{"status":"IN_PROGRESS"}')
+else:
+    (output.parent / 'outcome.json').write_text('{"kind":"diagnostic"}')
 output.write_text('# ' + role + ' material\n\n[Original](../../../../../evidence.md)')
 """)
             config = {role: {'provider': 'custom', 'command': [sys.executable, str(worker), role, '{state_file}', '{output_file}', str(root)], 'timeout_seconds': 60} for role in ('expert', 'executor')}
@@ -116,12 +119,20 @@ output.write_text('# ' + role + ' material\n\n[Original](../../../../../evidence
                 trace('Expert')
                 expect(page.get_by_label('调用事件')).to_contain_text('cancelled')
                 step = root / '.archa/topics/research/steps/step-01'
+                button('1 · 调用').click()
+                expect(page.get_by_label('调用事件')).to_contain_text('exit_code=9')
+                button('退出与发布回执').click()
+                expect(page.get_by_role('tabpanel', name='正文')).to_contain_text('exited with code 9')
+                tab('动作时间线').click()
+                button('2 · 调用').click()
+                expect(page.get_by_label('调用事件')).to_contain_text('cancelled')
+                finalize_attempt = sorted((step / '.attempts').glob('*-expert_finalize'))[-1]
                 def publish_trace(label, count):
-                    log = step / '.expert_finalize.log'
+                    log = finalize_attempt / 'worker.log'
                     temporary_log = step / '.trace-log.tmp'
                     temporary_log.write_text(label + ' raw log\n')
                     temporary_log.replace(log)
-                    events = step / '.expert_finalize.events.jsonl'
+                    events = finalize_attempt / 'worker.events.jsonl'
                     temporary_events = step / '.trace-events.tmp'
                     temporary_events.write_text(''.join(json.dumps(dict(seq=n, ts=label, kind='lifecycle', title='started' if n == 1 else label + str(n), status='running', detail=label)) + '\n' for n in range(1, count + 1)))
                     temporary_events.replace(events)
@@ -233,7 +244,7 @@ output.write_text('# ' + role + ' material\n\n[Original](../../../../../evidence
                 for _ in range(3):
                     assert page.request.get(origin + '/api/observer/v1/topics/research').ok
                 assert (staging / 'untouched').read_text() == 'Keep failed staging'
-                assert not (root / '.archa/topics/research/steps/step-01/.expert_finalize.prompt.md').exists()
+                assert (finalize_attempt / 'prompt.md').read_text().startswith('Role: expert_finalize')
                 page.get_by_role('button', name='复制路径').focus()
                 page.locator('#material-reader').evaluate('(el) => {el.scrollTop = 30; el.dataset.before = String(el.scrollTop)}')
                 expect(summary).to_contain_text('执行中断')
@@ -289,16 +300,21 @@ if 'Role: expert_revise' in text:
     assert '<current_probe>' in text and 'Measure the exact integer sum.' in text
     assert '<user_direction>' in text and 'Focus on negative integers' in text
     time.sleep(2)
-    state.write_text((topic / 'STATE.md').read_text())
+    state.write_text('Measure integer precision under the revised conditions.')
+    (state.parent / 'decision.json').write_text('{"status":"IN_PROGRESS"}')
     output.write_text('# Revised probe\n\nMeasure negative integer sums.')
     sys.exit(0)
 if role == 'expert':
-    state.write_text((topic / 'STATE.md').read_text())
-    if state == output: sys.exit(0)
+    state.write_text('The exact integer sum remains the comparison reference.')
+    if state == output:
+        (state.parent / 'decision.json').write_text('{"status":"BUDGET_EXHAUSTED"}')
+        sys.exit(0)
+    (state.parent / 'decision.json').write_text('{"status":"IN_PROGRESS"}')
     output.write_text('# Hypothesis and evidence\n\nHypothesis: float conversion loses integer precision.\n\nEvidence: baseline input 9007199254740993 produced 9007199254740992.\n\n## Probe design\n\nMeasure the exact integer sum.')
 else:
     expected = 'Measure negative integer sums.' if 'step-01' in output.parts else 'Measure the exact integer sum.'
     assert expected in text
+    (output.parent / 'outcome.json').write_text('{"kind":"diagnostic"}')
     output.write_text('Observed negative integer mismatch from revised probe. layer_cycles=120, vs 基线 −20%, PASS.')
 """)
                 (root / '.archa/workers.json').write_text(json.dumps({role: {
@@ -385,8 +401,8 @@ else:
                 commit.mkdir()
                 (commit / 'probe.md').write_text('Measure the exact integer sum.')
                 expect(summary).to_contain_text('发布中')
-                expect(button('批准继续')).to_be_disabled()
-                expect(button('反馈修订')).to_be_disabled()
+                expect(button('批准继续')).to_have_count(0)
+                expect(button('反馈修订')).to_have_count(0)
                 expect(page.get_by_label('追加轮数')).to_be_disabled()
                 button('恢复未完成的发布并继续').click()
                 expect(summary).to_contain_text('轮数耗尽', timeout=10000)

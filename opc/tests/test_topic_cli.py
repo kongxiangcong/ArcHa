@@ -1,5 +1,5 @@
 """Topic behavior through the independently deployed project-local CLI."""
-from opc.tests.worker_fixture import custom
+from opc.tests.worker_fixture import attempt_file, custom
 import json
 import os
 from pathlib import Path
@@ -37,6 +37,26 @@ def cli(project, *args, ok=True):
 def scripted(project):
     config = {role: custom() for role in ('expert', 'executor')}
     (project / '.archa/workers.json').write_text(json.dumps(config))
+
+
+def faulted_step(project, fault):
+    code = """import os, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from opc.cli import main
+""" + fault + """
+raise SystemExit(main(['step', '-p', sys.argv[2], '--topic', 'research']))
+"""
+    return subprocess.run([sys.executable, '-c', code, str(project / '.archa/runtime'), str(project)],
+                          cwd=project, capture_output=True, text=True)
+
+
+TELEMETRY_WRITE_FAULT = """replace = os.replace
+def fail_trace(source, target):
+    if pathlib.Path(target).name == 'worker.events.jsonl':
+        raise PermissionError('test trace is unwritable')
+    return replace(source, target)
+os.replace = fail_trace
+"""
 
 
 def test_deployed_topic_handoff(project):
@@ -146,7 +166,7 @@ def test_topic_launcher_cannot_dispatch_legacy_commands(project):
 def test_commands_accept_prompt_path_and_stdin_with_file_results(project):
     cli(project, 'init', '--goal', 'Investigate evidence')
     script = project / 'worker.py'
-    script.write_text("""import pathlib, sys
+    script.write_text("""import json, pathlib, sys
 role, state, output, prompt, topic = sys.argv[1:]
 text = pathlib.Path(prompt).read_text()
 assert '<goal>' in text and 'Investigate evidence' in text and '<state>' in text
@@ -160,11 +180,13 @@ if role == 'expert':
     assert '<previous_result>' not in text
     current = (pathlib.Path(topic) / 'STATE.md').read_text()
     assert 'STATUS: IN_PROGRESS' in current
-    pathlib.Path(state).write_text(current + '\\nEvidence reviewed.\\n')
+    pathlib.Path(state).write_text(current.partition('\\n\\n')[2] + '\\nEvidence reviewed.\\n')
+    pathlib.Path(state).with_name('decision.json').write_text(json.dumps({'status': 'IN_PROGRESS'}))
     pathlib.Path(output).write_text('One focused question')
 else:
     assert '<probe>\\nOne focused question\\n</probe>' in text
     pathlib.Path(output).write_text('Actual observation\\n')
+    pathlib.Path(output).with_name('outcome.json').write_text(json.dumps({'kind': 'diagnostic'}))
     print('Final chat is diagnostic only')
     print('Diagnostic only', file=sys.stderr)
 """)
@@ -177,7 +199,7 @@ else:
     assert cli(project, 'step')['completed_rounds'] == 1
     step = project / '.archa/topics/research/steps/step-01'
     assert (step / 'result.md').read_text() == 'Actual observation\n'
-    assert 'Diagnostic only' in (step / '.executor.log').read_text()
+    assert 'Diagnostic only' in attempt_file(step, 'executor', 'worker.log').read_text()
 
 
 @pytest.mark.parametrize(('change', 'message'), [
@@ -230,8 +252,10 @@ def test_executor_failures_preserve_logs_without_publishing(project, body, messa
     assert status['completed_rounds'] == 0
     step = project / '.archa/topics/research/steps/step-01'
     assert not (step / 'result.md').exists()
+    receipt, = (step / '.attempts').glob('*-executor/receipt.json')
+    assert json.loads(receipt.read_text())['publication']['status'] == 'failed'
     if message == 'timed out':
-        assert 'before timeout' in (step / '.executor.log').read_text()
+        assert 'before timeout' in attempt_file(step, 'executor', 'worker.log').read_text()
 
 
 def test_retry_cannot_publish_previous_failed_result(project):
@@ -258,12 +282,13 @@ def test_streamed_logs_and_descendants_finish_before_result_publish(project, par
     marker = project / 'descendant-wrote'
     child = f"import time; from pathlib import Path; time.sleep(1.5); Path({str(marker)!r}).touch()"
     script = project / 'process.py'
-    script.write_text("import pathlib,subprocess,sys,time\n"
+    script.write_text("import json,pathlib,subprocess,sys,time\n"
                       "assert 'Check evidence' in sys.stdin.read()\n"
                       f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
                       "print('visible while running', flush=True)\n"
                       "print('diagnostic', file=sys.stderr, flush=True)\n"
                       "pathlib.Path(sys.argv[1]).write_text('Observation')\n"
+                      "pathlib.Path(sys.argv[1]).with_name('outcome.json').write_text(json.dumps({'kind':'diagnostic'}))\n"
                       f"time.sleep({.5 if parent_exits else 10})\n")
     config = {'expert': custom(), 'executor': {'provider': 'custom',
         'command': [sys.executable, str(script), '{output_file}'],
@@ -276,8 +301,9 @@ def test_streamed_logs_and_descendants_finish_before_result_publish(project, par
     try:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            log = step / '.executor.log'
-            if log.exists() and 'visible while running' in log.read_text():
+            logs = list((step / '.attempts').glob('*-executor/worker.log'))
+            if logs and 'visible while running' in logs[-1].read_text():
+                log = logs[-1]
                 break
             time.sleep(.01)
         assert process.poll() is None
@@ -301,15 +327,16 @@ def test_missing_project_config_uses_distributed_codex_provider(project):
     (project / '.archa/workers.json').unlink()
     # Exercise the deployed default through a real executable, without model access.
     binary = project / 'codex'
-    binary.write_text('#!' + sys.executable + '\n' + "import pathlib,re,sys\n"
+    binary.write_text('#!' + sys.executable + '\n' + "import json,pathlib,re,sys\n"
                       "assert sys.argv[1] == 'exec'\n"
                       "assert '--ephemeral' in sys.argv\n"
                       "assert '--json' in sys.argv\n"
                       "assert '-s' not in sys.argv\n"
                       "prompt = sys.stdin.read()\n"
                       "assert 'Check evidence' in prompt\n"
-                      "output = re.search(r'Write complete result to (.+)\\.', prompt)[1]\n"
-                      "pathlib.Path(output).write_text('Default result')\n")
+                      "output = pathlib.Path(re.search(r'Write the result to (.+?)\\. Write ', prompt)[1])\n"
+                      "output.write_text('Default result')\n"
+                      "output.with_name('outcome.json').write_text(json.dumps({'kind': 'diagnostic'}))\n")
     binary.chmod(0o755)
     result = subprocess.run([sys.executable, str(project / '.archa/archa.py'), 'step',
                              '-p', str(project), '--topic', 'research'], capture_output=True,
@@ -355,7 +382,7 @@ def test_expert_must_write_state_before_publishing(project, finalize):
     step = topic / 'steps/step-01'
     if not finalize:
         assert not (step / 'probe.md').exists()
-    log = step / ('.expert_finalize.log' if finalize else '.expert.log')
+    log = attempt_file(step, 'expert_finalize' if finalize else 'expert', 'worker.log')
     assert 'Expert exited without updating state' in log.read_text()
 
 
@@ -382,21 +409,23 @@ assert os.environ['ARCHA_OVERRIDE_TEST'] == 'configured'
         config = {role: {'provider': 'codex', 'model': 'test-model', 'reasoning_effort': 'high',
                   'env': {'ARCHA_OVERRIDE_TEST': 'configured'}} for role in ('expert', 'executor')}
         (project / '.archa/workers.json').write_text(json.dumps(config))
-    worker.write_text(expected + '''import pathlib, re, sys
+    worker.write_text(expected + '''import json, pathlib, re, sys
 prompt = sys.stdin.read()
 role = prompt.splitlines()[0]
-state = re.search(r"Write complete state to (.+)\\.", prompt)
+state = re.search(r"Write the cognitive body to (.+?)\\. ArcHa", prompt)
 if state:
     path = pathlib.Path(state[1])
     completed = 'expert_finalize' in role
     status = 'COMPLETED' if completed else 'IN_PROGRESS'
-    path.write_text('# Exploration State\\nSTATUS: ' + status + '\\nMAX_ROUNDS: 1\\n\\nObserved exact integer mismatch.')
+    path.write_text('Observed exact integer mismatch.')
+    path.with_name('decision.json').write_text(json.dumps({'status': status}))
     probe = re.search(r"write one probe to (.+)\\.", prompt)
     if probe:
         pathlib.Path(probe[1]).write_text('Compare [9007199254740993] to exact integer sum.')
 else:
-    result = re.search(r"Write complete result to (.+)\\.", prompt)
-    pathlib.Path(result[1]).write_text('Input [9007199254740993]; expected 9007199254740993; actual 9007199254740992.')
+    path = pathlib.Path(re.search(r"Write the result to (.+?)\\. Write ", prompt)[1])
+    path.write_text('Input [9007199254740993]; expected 9007199254740993; actual 9007199254740992.')
+    path.with_name('outcome.json').write_text(json.dumps({'kind': 'diagnostic'}))
 if '-o' in sys.argv:
     pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('Done; see the file I wrote.')
 print('Done; see the file I wrote.')
@@ -439,10 +468,14 @@ def test_deployed_probe_breakpoints_continue_and_finalize(project):
 @pytest.mark.parametrize('terminal', ['COMPLETED', 'BLOCKED'])
 def test_debug_probes_preserves_expert_terminal_decision(project, terminal):
     cli(project, 'init', '--goal', 'Inspect evidence')
-    body = "import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(pathlib.Path(sys.argv[2]).read_text().replace('IN_PROGRESS', sys.argv[3]))"
+    body = """import json, pathlib, sys
+state = pathlib.Path(sys.argv[1])
+state.write_text('The evidence was reviewed.')
+state.with_name('decision.json').write_text(json.dumps(dict(status=sys.argv[2])))
+"""
     (project / '.archa/workers.json').write_text(json.dumps({
         'expert': {'provider': 'custom', 'command': [sys.executable, '-c', body, '{state_file}',
-                              '{topic_dir}/STATE.md', terminal],
+                              terminal],
                    'timeout_seconds': 5},
         'executor': custom()}))
     result = subprocess.run([sys.executable, str(project / '.archa/archa.py'), 'run',
@@ -472,13 +505,14 @@ def test_deployed_revise_preserves_round_and_failed_proposal(project):
     topic = project / '.archa/topics/research'
     original = (topic / 'steps/step-01/probe.md').read_text()
     worker = project / 'revise.py'
-    worker.write_text("""import pathlib, sys
+    worker.write_text("""import json, pathlib, sys
 state, output = map(pathlib.Path, sys.argv[1:])
 text = sys.stdin.read()
 assert '<current_probe>\\n# Probe' in text and 'Inspect evidence' in text
 assert '<user_direction>' in text and 'Focus on the baseline' in text
 assert 'Keep IN_PROGRESS' in text and 'For COMPLETED or BLOCKED' not in text
-state.write_text(state.parents[3].joinpath('STATE.md').read_text())
+state.write_text('Keep the existing evidence.')
+state.with_name('decision.json').write_text(json.dumps({'status': 'IN_PROGRESS'}))
 output.write_text('Revised baseline probe')
 """)
     (project / '.archa/workers.json').write_text(json.dumps({
@@ -501,12 +535,13 @@ output.write_text('Revised baseline probe')
 def test_deployed_expert_receives_probe_hypothesis_and_evidence_contract(project):
     cli(project, 'init', '--goal', 'Inspect integer precision', '--max-rounds', '2')
     worker = project / 'expert.py'
-    worker.write_text("""import pathlib, sys
+    worker.write_text("""import json, pathlib, sys
 state, output, topic = map(pathlib.Path, sys.argv[1:])
 text = sys.stdin.read()
 assert 'hypothesis and supporting' in text
 assert 'evidence or rationale' in text
-state.write_text((topic / 'STATE.md').read_text())
+state.write_text('The baseline showed an integer precision loss.')
+state.with_name('decision.json').write_text(json.dumps({'status': 'IN_PROGRESS'}))
 output.write_text('# Hypothesis\\nFloat conversion loses integer precision.\\n\\n'
                   '## Evidence\\nBaseline 9007199254740993 became 9007199254740992.\\n\\n'
                   '## Probe\\nCompare exact integer addition with the baseline.')
@@ -522,9 +557,20 @@ output.write_text('# Hypothesis\\nFloat conversion loses integer precision.\\n\\
 
 def test_custom_provider_uses_stdin_and_file_outputs(project):
     cli(project, 'init', '--goal', 'Check evidence')
-    body = "import pathlib,sys; text=sys.stdin.read(); assert 'Check evidence' in text; pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[3]).read_text()); pathlib.Path(sys.argv[2]).write_text('Probe from stdin')"
+    body = """import json, pathlib, sys
+state, output = map(pathlib.Path, sys.argv[1:3])
+text = sys.stdin.read()
+assert 'Check evidence' in text
+if text.startswith('Role: expert'):
+    state.write_text('Evidence is ready to check.')
+    state.with_name('decision.json').write_text(json.dumps(dict(status='IN_PROGRESS')))
+    output.write_text('Probe from stdin')
+else:
+    output.write_text('Observation from stdin')
+    output.with_name('outcome.json').write_text(json.dumps(dict(kind='diagnostic')))
+"""
     config = {role: {'provider': 'custom', 'command': [sys.executable, '-c', body,
-              '{state_file}', '{output_file}', '{topic_dir}/STATE.md']} for role in ('expert', 'executor')}
+              '{state_file}', '{output_file}']} for role in ('expert', 'executor')}
     (project / '.archa/workers.json').write_text(json.dumps(config))
     assert cli(project, 'step')['next_action'] == 'executor'
     assert cli(project, 'step')['completed_rounds'] == 1
@@ -553,7 +599,7 @@ def test_custom_long_stdin_environment_model_and_prompt_cleanup(project, monkeyp
     monkeypatch.setenv('ARCHA_HOST_TEST', 'inherited')
     monkeypatch.setenv('ARCHA_OVERRIDE_TEST', 'host')
     worker = project / 'long.py'
-    worker.write_text("""import os, pathlib, sys
+    worker.write_text("""import json, os, pathlib, sys
 text = sys.stdin.read()
 assert len(text.encode()) > 131072 and '证据' in text
 assert text == pathlib.Path(sys.argv[4]).read_text()
@@ -561,7 +607,9 @@ assert sys.argv[5] == 'chosen-model'
 assert os.environ['ARCHA_HOST_TEST'] == 'inherited'
 assert os.environ['ARCHA_OVERRIDE_TEST'] == 'configured'
 assert pathlib.Path.cwd() == pathlib.Path(sys.argv[6])
-pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[3]).read_text())
+state = pathlib.Path(sys.argv[1])
+state.write_text(pathlib.Path(sys.argv[3]).read_text().partition('\\n\\n')[2])
+state.with_name('decision.json').write_text(json.dumps({'status': 'IN_PROGRESS'}))
 pathlib.Path(sys.argv[2]).write_text('Long stdin probe')
 """)
     spec = {'provider': 'custom', 'model': 'chosen-model', 'env': {'ARCHA_OVERRIDE_TEST': 'configured'},
@@ -569,7 +617,7 @@ pathlib.Path(sys.argv[2]).write_text('Long stdin probe')
                         '{topic_dir}/STATE.md', '{prompt_file}', '{model}', '{workdir}']}
     (project / '.archa/workers.json').write_text(json.dumps({'expert': spec, 'executor': custom()}))
     assert cli(project, 'step')['next_action'] == 'executor'
-    assert not list(topic.rglob('*.prompt.md'))
+    assert '证据' in attempt_file(topic / 'steps/step-01', 'expert', 'prompt.md').read_text()
     assert (topic / 'steps/step-01/probe.md').read_text() == 'Long stdin probe'
 
 
@@ -578,14 +626,14 @@ def test_deployed_lifecycle_distinguishes_process_and_publication(project):
     scripted(project)
     cli(project, 'step')
     step = project / '.archa/topics/research/steps/step-01'
-    events = [json.loads(line) for line in (step / '.expert.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(step, 'expert', 'worker.events.jsonl').read_text().splitlines()]
     assert [event['title'] for event in events] == ['started', 'completed']
     assert set(events[0]) == {'seq', 'ts', 'kind', 'title', 'status', 'detail'}
     assert 'custom' in events[0]['detail']
     config = {'expert': custom(), 'executor': {'provider': 'custom', 'command': [sys.executable, '-c', 'print("no artifact")']}}
     (project / '.archa/workers.json').write_text(json.dumps(config))
     assert 'missing or blank' in cli(project, 'step', ok=False)
-    events = [json.loads(line) for line in (step / '.executor.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(step, 'executor', 'worker.events.jsonl').read_text().splitlines()]
     assert events[-1]['title'] == 'completed'
     assert 'exit_code=0' in events[-1]['detail']
     assert not (step / 'result.md').exists()
@@ -602,7 +650,7 @@ def test_deployed_process_failure_trace(project, body, outcome):
         'executor': custom()}))
     cli(project, 'step', ok=False)
     step = project / '.archa/topics/research/steps/step-01'
-    events = [json.loads(line) for line in (step / '.expert.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(step, 'expert', 'worker.events.jsonl').read_text().splitlines()]
     assert events[-1]['title'] == outcome and events[-1]['status'] == 'error'
     assert not (step / 'probe.md').exists()
 
@@ -611,34 +659,33 @@ def test_deployed_trace_failure_does_not_prevent_publication(project):
     cli(project, 'init', '--goal', 'Trace fault')
     scripted(project)
     step = project / '.archa/topics/research/steps/step-01'
-    step.mkdir()
-    # File boundary failure: the event destination cannot be atomically replaced.
-    (step / '.expert.events.jsonl').mkdir()
-    result = subprocess.run([sys.executable, str(project / '.archa/archa.py'), 'step', '-p', str(project), '--topic', 'research'], capture_output=True, text=True)
+    result = faulted_step(project, TELEMETRY_WRITE_FAULT)
     assert result.returncode == 0, result.stderr
     assert 'Telemetry incomplete:' in result.stderr
-    assert 'Telemetry incomplete:' in (step / '.expert.log').read_text()
+    assert 'Telemetry incomplete:' in attempt_file(step, 'expert', 'worker.log').read_text()
     assert (step / 'probe.md').exists()
 
 
-def test_deployed_four_roles_replace_only_their_own_stream(project):
+def test_deployed_four_roles_keep_separate_attempt_streams(project):
     cli(project, 'init', '--goal', 'Four roles', '--max-rounds', '1')
     scripted(project)
     cli(project, 'run', '--debug-probes')
     step = project / '.archa/topics/research/steps/step-01'
-    expert = (step / '.expert.events.jsonl').read_bytes()
+    expert = attempt_file(step, 'expert', 'worker.events.jsonl').read_bytes()
     for attempt in range(2):
         cli(project, 'revise', '--feedback', 'Keep the baseline')
-        events = [json.loads(line) for line in (step / '.expert_revise.events.jsonl').read_text().splitlines()]
+        path = attempt_file(step, 'expert_revise', 'worker.events.jsonl')
+        events = [json.loads(line) for line in path.read_text().splitlines()]
         assert [event['seq'] for event in events] == [1, 2]
         if attempt:
-            assert events[0]['ts'] != previous
-        previous = events[0]['ts']
+            assert events[0]['ts'] != previous[0]['ts']
+            assert [json.loads(line) for line in previous_path.read_text().splitlines()] == previous
+        previous, previous_path = events, path
     cli(project, 'step')
     cli(project, 'step')
-    assert (step / '.expert.events.jsonl').read_bytes() == expert
+    assert attempt_file(step, 'expert', 'worker.events.jsonl').read_bytes() == expert
     for role in ('expert', 'executor', 'expert_revise', 'expert_finalize'):
-        events = [json.loads(line) for line in (step / f'.{role}.events.jsonl').read_text().splitlines()]
+        events = [json.loads(line) for line in attempt_file(step, role, 'worker.events.jsonl').read_text().splitlines()]
         assert events[-1]['title'] == 'completed'
     assert not (step.parent / 'step-02').exists()
 
@@ -649,6 +696,6 @@ def test_deployed_startup_failure_has_actual_context(project):
         'expert': {'provider': 'custom', 'command': [str(project / 'missing-worker')]},
         'executor': custom()}))
     assert 'missing-worker' in cli(project, 'step', ok=False)
-    events = [json.loads(line) for line in (project / '.archa/topics/research/steps/step-01/.expert.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(project / '.archa/topics/research/steps/step-01', 'expert', 'worker.events.jsonl').read_text().splitlines()]
     assert events[-1]['title'] == 'failed'
     assert 'missing-worker' in events[-1]['detail']

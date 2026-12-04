@@ -1,8 +1,9 @@
 """Single role dispatch with explicit prepared and published output boundaries."""
-import os
+from contextlib import contextmanager
 import re
 from . import candidates
-from .workspace import TopicWorkspace
+from .attempts import Attempt
+from .workspace import DeliveryError, TopicWorkspace, draft_text, review_round
 from ..adapters.prompts import prompt
 from ..adapters.worker import invoke
 
@@ -65,9 +66,12 @@ class TopicEngine:
             self.step_locked()
         return self.workspace.status()
 
+    @contextmanager
     def lifecycle(self, role=None):
         from .topic_control import lifecycle
-        return lifecycle(self.workspace, role=role)
+        with lifecycle(self.workspace, role=role):
+            self.workspace.require_delivery_contract()
+            yield
 
     def step_locked(self, *, revise=False):
         """Dispatch once with the project lock held and recovery complete."""
@@ -84,36 +88,99 @@ class TopicEngine:
             raise ValueError('GOAL.md is empty; fill Objective, Environment entry and Completion criteria')
         directory = w.path / 'steps' / f'step-{status["current_round"]:02d}'
         directory.mkdir(exist_ok=True)
-        stage = directory / '.staging.expert'
-        if stage.exists() or (directory / '.staging.commit').exists():
-            raise ValueError('unfinished Expert output requires recovery before dispatch')
-        if role.startswith('expert'):
-            stage.mkdir()
+        expert = role.startswith('expert')
+        git_worktrees = (w.path / '.git-worktrees').exists()
+        baseline = status['baseline_ref']
+        candidate = None
+        if role == 'executor':
+            if git_worktrees:
+                baseline = w.git_baseline(baseline)
+                if candidates.mode(directory / 'probe.md'):
+                    candidate = candidates.Candidate(w, directory, base=baseline)
+                    candidate.prepare()
+                elif (directory / 'candidate.json').exists():
+                    raise ValueError('started candidate requires its original worktree probe')
+            elif baseline is not None:
+                w.check_reference(baseline, f'{directory}: current baseline')
+        stage = directory / ('.staging.expert' if expert else '.staging.executor')
+        stage.mkdir()
+        if expert:
             state_file = stage / 'STATE.md'
             output_file = state_file if role == 'expert_finalize' else stage / 'probe.md'
         else:
-            state_file, output_file = w.path / 'STATE.md', directory / '.staging.result.md'
-        candidate = None
-        if role == 'executor' and (w.path / '.git-worktrees').exists():
-            if candidates.mode(directory / 'probe.md'):
-                candidate = candidates.Candidate(w, directory)
-                candidate.prepare()
-            elif (directory / 'candidate.json').exists():
-                raise ValueError('started candidate requires its original worktree probe')
-        prepared = directory / '.candidate.result.md'
-        if not candidate or not prepared.exists():
-            invoke(w, role, prompt(w, role, directory, state_file, output_file),
-                   state_file, output_file, directory / f'.{role}.log',
-                   workdir=candidate.tree if candidate else w.project)
-            if candidate:
-                os.replace(output_file, prepared)
-        if candidate:
-            candidate.snapshot()
-            output_file = prepared
-        if role.startswith('expert'):
-            w.commit_expert(directory, status['max_rounds'], finalize=role == 'expert_finalize', revise=revise)
+            state_file, output_file = w.path / 'STATE.md', stage / 'result.md'
+        finalize = role == 'expert_finalize'
+        review = None
+        if expert:
+            body = state_file
+            targets = [w.path / 'STATE.md']
+            if not finalize:
+                targets.append(directory / 'probe.md')
+            review = review_round(directory, finalize=finalize, revise=revise)
+            if review:
+                targets.append(review / 'decision.json')
         else:
-            if not output_file.read_text().strip():
-                raise ValueError('Executor result is empty')
-            os.replace(output_file, directory / 'result.md')
+            body = output_file
+            targets = [directory / name for name in ('result.md', 'outcome.json', 'candidate.json', 'candidate.patch')]
+        message = prompt(w, role, directory, state_file, output_file, status=status, review=review,
+                         candidate=candidate, baseline=baseline)
+        original_body = None
+        for repair in (False, True):
+            check_stop(w)
+            attempt = Attempt.start(directory, role, message, repair=repair)
+            try:
+                invoke(w, role, state_file, output_file, attempt,
+                       workdir=candidate.tree if candidate else w.project)
+                if repair and body.read_bytes() != original_body.read_bytes():
+                    raise DeliveryError(f'{body}: repair changed the original body')
+                attempt.stage_publication(w.project, targets)
+                if expert:
+                    commit = w.prepare_expert(directory, status['max_rounds'], finalize=finalize, revise=revise)
+                else:
+                    w.prepare_result(directory, baseline, candidate)
+            except DeliveryError as exc:
+                attempt.preserve_draft(stage, exc)
+                if repair:
+                    raise
+                original_body = attempt.path / 'drafts' / body.name
+                try:
+                    draft_text(original_body)
+                except DeliveryError:
+                    raise exc from None
+                message = repair_prompt(role, body, exc, git_worktrees=git_worktrees,
+                                        needs_verdict=bool(review and status['pending_verdict']))
+            except (OSError, ValueError) as exc:
+                attempt.preserve_draft(stage, exc)
+                raise
+            else:
+                break
+        try:
+            if expert:
+                w.publish_expert(commit)
+            else:
+                w.publish_result(directory)
+        except (OSError, ValueError) as exc:
+            attempt.publication_failed(exc)
+            raise
+        attempt.published(w.project)
         return w.status()
+
+
+def repair_prompt(role, body, error, *, git_worktrees, needs_verdict):
+    if role.startswith('expert'):
+        contract = 'Write decision.json as a JSON object with status. Include policy_state only if already decided.'
+        if needs_verdict:
+            contract += ' Include verdict with accept or reject and a nonempty reason.'
+        else:
+            contract += ' Do not include verdict for this turn.'
+        if role != 'expert_finalize':
+            contract += ' IN_PROGRESS requires a probe.md.'
+    else:
+        contract = 'Write outcome.json as a JSON object with kind diagnostic or candidate according to the draft.'
+        if not git_worktrees:
+            contract += ' Candidate outcomes require baseline_ref and candidate_ref for the measured comparison.'
+    return (f'Role: {role}\nTask: repair delivery\nError: {error}\n'
+            f'Existing draft body: {body}\nDeliver the required files in {body.parent}.\n{contract}\n'
+            f'Reserve the staging directory for the declared delivery files. Move any existing supporting '
+            f'material to {body.parent.parent}.\n'
+            'Fix only the delivery error. Preserve the draft body and measured facts. Do not rerun the experiment.\n')

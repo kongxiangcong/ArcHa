@@ -13,7 +13,15 @@ export const stepName = (number: number) =>
 export function phase(topic: Topic) {
   if (topic.error && !topic.status) return "读取错误";
   if (topic.activity === "stopping") return "停止中";
-  if (topic.activity === "unknown") return "执行状态未知";
+  if (topic.activity === "other_topic")
+    return topic.active_topic
+      ? `其他专题运行中 · ${topic.active_topic}`
+      : "其他专题运行中";
+  if (topic.activity === "stale") return "有遗留执行记录";
+  if (topic.activity === "unknown")
+    return topic.execution_lock_held
+      ? "锁已占用，执行归属未知"
+      : "执行状态未知";
   if (topic.publishing) return "发布中";
   if (topic.activity === "running") return "运行中";
   if (topic.status === "COMPLETED") return "研究完成";

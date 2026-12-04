@@ -183,6 +183,25 @@ header strong {
 fieldset {
   margin: 0 0 22px;
 }
+.topic-progress {
+  margin: 8px 0;
+}
+.topic-progress div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.topic-progress dd {
+  margin: 0;
+  text-align: right;
+}
+.topic-progress dd,
+.progress-note {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 h1,
 h2,
 p,
