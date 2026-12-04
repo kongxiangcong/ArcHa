@@ -15,6 +15,8 @@
 | [cross-platform.md](cross-platform.md) | Windows / Linux 使用与环境边界 |
 | [validation.md](validation.md)、[integration-validation.md](integration-validation.md) | v0.1 / v0.2 历史验证索引 |
 
+[ArcHa 框架研究循环优化提案](design/research-loop-reliability.md)（待讨论）涵盖交付与发布可靠性、候选裁决、轮间交接及研究进度展示。
+
 历史设计入口：[框架实现方案](design/OPC%20框架实现方案.md)、[项目接入与目录规范](design/OPC%20项目接入与目录规范.md)。历史讨论见 [OPC 讨论白板](discussions/opc/winson-whiteboard.md)，历史 Windows FT06 与 onboard 记录见 [reports/README](reports/README.md)。
 
 历史任务完成改造：[任务完成主线 spec](design/task-completion/spec.md) 与 [实施 tickets](design/task-completion/tickets.md)、[工程验证方案](design/task-completion/validation.md) 与 [开发提示词](design/task-completion/development-prompt.md)（2026-10-27；逐票实施及真实验证状态以 tickets 为准）。
