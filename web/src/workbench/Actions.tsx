@@ -15,7 +15,8 @@ export function useActions(d: TopicDetail, refresh: () => void) {
   }, [d.current_round, d.probe_breakpoint]);
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState("");
-  const busy = pending || d.publishing || d.activity !== "idle";
+  const canResume = d.activity === "idle" || d.activity === "stale";
+  const busy = pending || d.publishing || !canResume;
   async function submit(request: () => Promise<unknown>) {
     setPending(true);
     setFailure("");
@@ -90,14 +91,16 @@ export function TopicControls({ d, a }: { d: TopicDetail; a: Actions }) {
         )}
         {exhausted && <small>轮数已耗尽，请追加预算后继续。</small>}
       </fieldset>
-      {d.publishing && d.activity === "idle" && !d.execution && (
-        <button
-          disabled={a.pending}
-          onClick={() => a.submit(() => api.resume(d.topic))}
-        >
-          恢复未完成的发布并继续
-        </button>
-      )}
+      {d.publishing &&
+        (d.activity === "idle" || d.activity === "stale") &&
+        !d.execution && (
+          <button
+            disabled={a.pending}
+            onClick={() => a.submit(() => api.resume(d.topic))}
+          >
+            恢复未完成的发布并继续
+          </button>
+        )}
     </>
   );
 }
@@ -113,15 +116,16 @@ export function Handoff({
   const { editing, setEditing, feedback, setFeedback } = a;
   const [now, setNow] = useState(Date.now);
   const run = d.execution;
+  const active = d.activity === "running" || d.activity === "stopping";
   useEffect(() => {
-    if (!run) return;
+    if (!run || !active) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [run?.id]);
+  }, [run?.id, active]);
   return (
     <div className="handoff nodrag nopan">
       <strong>{phase(d)}</strong>
-      {run && (
+      {run && active && (
         <small>
           {roleNames[run.role] || run.role} ·{" "}
           {Math.max(0, Math.floor((now - Date.parse(run.started_at)) / 1000))} s
@@ -134,11 +138,15 @@ export function Handoff({
           disabled={
             a.pending ||
             d.activity === "stopping" ||
-            (d.publishing && d.activity !== "unknown")
+            (d.publishing && d.activity === "running")
           }
           onClick={() => a.submit(() => api.stop(d.topic, run.id))}
         >
-          {d.activity === "unknown" ? "确认并结束遗留执行" : "停止执行"}
+          {d.activity === "stale"
+            ? "清理遗留执行记录"
+            : d.activity === "unknown"
+              ? "确认并结束遗留执行"
+              : "停止执行"}
         </button>
       ) : (
         d.probe_breakpoint && (
