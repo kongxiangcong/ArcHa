@@ -24,6 +24,12 @@ export type Topic = {
   status?: string;
   max_rounds?: number;
   completed_rounds?: number;
+  reviewed_rounds?: number | null;
+  pending_verdict?: boolean | null;
+  baseline_ref?: string | null;
+  handoff?: string | null;
+  verdict?: { decision: "accept" | "reject"; reason: string } | null;
+  policy_state?: Record<string, unknown>;
   current_round?: number;
   next_action?: string;
   activity?: Activity;
