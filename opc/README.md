@@ -22,13 +22,13 @@
 
 ### 可选的 Git 候选轮次
 
-在 Git 工程根目录为专题运行 `init --git-worktrees`，可在首份探针发布前启用。启用时的已提交 HEAD 是初始基线，专题的 `.git-worktrees` 记录其私有 Git 引用名。原工作区的未提交修改不参与实验。
+在 Git 工程根目录为专题运行 `init --git-worktrees`，可在首份探针发布前启用。专题的 `.git-worktrees` 记录私有 Git 引用和启用时的已提交 HEAD。原工作区的未提交修改不参与实验。
 
 Expert 在探针首行写 `WORKSPACE: read-only` 或 `WORKSPACE: git-worktree`。只读调查沿用原工程目录；修改源码的探针从专题基线建立独立的 detached worktree。Executor 在其中保留受测源码，将验证输出写在轮次目录。ArcHa 收录已跟踪和新增的非忽略文件；若忽略的源码也是实验输入，Executor 需显式暂存。构建缓存可随候选清理。
 
-每轮的 `candidate.json` 记录基线、候选提交和 Git 处置状态，`candidate.patch` 保存可用 `git apply --binary` 重放的差异。Executor 在 `outcome.json` 声明候选种类。Expert 的裁决及理由发布到被审核轮的 `decision.json`。接受会推进专题私有引用，拒绝保留原基线。处置结束后移除该轮 worktree。用户自行决定何时把已采纳提交合入工作分支。Git 拒绝清理时，排除错误后用 `resume` 续发原裁决。
+每轮的 `candidate.json` 记录基线、候选提交和 Git 处置状态，`candidate.patch` 保存可用 `git apply --binary` 重放的差异。如果 worktree 干净且 HEAD 仍在基线，可提交诊断结果，由 Runtime 在发布时清理 worktree。Expert 的裁决及理由发布到被审核轮的 `decision.json`。接受会推进专题私有引用，拒绝保留原基线。Runtime 在派发下一次执行前确认私有引用仍指向正式基线。处置结束后移除该轮 worktree。用户自行决定何时把已采纳提交合入工作分支。Git 拒绝清理时，排除错误后用 `resume` 续发原交付。
 
-非 Git 专题可以在 `outcome.json` 中将已隔离保留的受测对象提交为候选，提供相异的 `baseline_ref` 和 `candidate_ref`。本地相对引用以专题目录为根，发布时须存在。首次比较沿用专题约定，后续候选须基于最近一次已接受的候选。Runtime 将正式引用交给下一 Executor，具体构建和复用方法由专题定义。原地修改无法保留基线和受测版本时，须报告这个限制。
+非 Git 专题可以在 `outcome.json` 中将已隔离保留的受测对象提交为候选，提供相异的 `baseline_ref` 和 `candidate_ref`。本地相对引用以专题目录为根，发布时须存在。首次比较沿用专题约定，后续候选须基于最近一次已接受的候选，尚未接受候选时沿用初始基线。Runtime 将正式引用交给下一 Executor，具体构建和复用方法由专题定义。原地修改无法保留基线和受测版本时，须报告这个限制。
 
 工程 `.archa/workers.json` 优先；缺省使用 [分发配置](scaffold/workers.json)，两个角色均为 Codex。例如自定义 Executor：
 
@@ -64,11 +64,11 @@ Expert 在探针首行写 `WORKSPACE: read-only` 或 `WORKSPACE: git-worktree`�
 
 模板按 argv 元素渲染，不提供 shell 转义；字面大括号写作 `{{` 与 `}}`。显式调用 shell 时由配置者负责引用。所有 Provider 完整继承宿主环境并叠加 `env`，沿用本机 HOME、登录与工具链。Codex 使用无状态、非交互 `exec --ephemeral --json`，继承用户 CLI 权限配置；权限不足直接失败，不自动放宽重试。DSH 使用 `dsh --profile headless --json -`，指定模型时通过临时 `--patch` 加载原生 `internal/config` 钩子，仅覆盖 `agent-default-model` 的 model，保留本机 provider、reasoningEffort 与配置表达式；调用结束删除补丁及模块。DSH 0.2.2-rc.1 的普通补丁会替换整个 config，不能用仅含 model 的补丁模拟深合并；模型为空不传补丁，继承本机配置。仅选择 DSH 时才需要安装和配置它。DSH headless 默认使用 API-key 路由，不默认启用交互登录存储；请按本机 DSH 配置设置认证。引擎不复制 HOME、登录文件或 CLI 会话，也不自动改变认证及权限配置。后续轮次可直接切换 Provider，继续读取专题权威材料。不要将 Codex `-o` 指向协议文件，它会用最终聊天摘要覆盖文件。
 
-Expert 在暂存目录写 `STATE.md` 认知正文与 `decision.json`，继续时同时写 `probe.md`。Runtime 生成正式状态标题和授权预算。决策包含 `status`，待审候选还需提供 `verdict` 对象，其 `decision` 值为 `accept` 或 `reject`，`reason` 为非空理由。按专题约定选填 `policy_state` 对象。读时沿用最近一次正式发布的快照，接受候选、策略结算和研究完成由 Expert 分别判断。
+Expert 根据已有证据写 `STATE.md` 认知正文与 `decision.json`，继续时同时写 `probe.md` 交给 Executor 执行。Runtime 生成正式状态标题和授权预算。决策包含 `status`，待审候选还需提供 `verdict` 对象，其 `decision` 值为 `accept` 或 `reject`，`reason` 为非空理由。审核诊断结果时省略 `verdict`。按专题约定选填 `policy_state` 对象。读时沿用最近一次正式发布的快照，接受候选、策略结算和研究完成由 Expert 分别判断。
 
 Executor 在暂存目录写 `result.md` 与 `outcome.json`。纯调查、负结果和有效实验限制可交付 `{"kind":"diagnostic"}`。有待审候选的结果交付 `{"kind":"candidate"}`，引用式候选还需上述基线和候选字段。结果的首个内容区块 `## Handoff` 简述观测和校验、认知变化、适用或重开条件及证据位置。长表、命令和 Trace 通过路径按需阅读。
 
-Worker 正常退出且归属进程结束后，Runtime 集中验证交付。有效正文遇到结构问题时，同一角色可在原暂存目录补交一次。修复仅接收错误、草稿路径与补交指令，保留原实测。超时、异常退出、制品丢失或再次交付失败会终止调用。实验正确性失败进入结果证据，由 Expert 裁决。原始 stdout/stderr 留在日志。每次调用的 Prompt、日志、Trace、回执及失败草稿在轮次 `.attempts/` 内按次保存，成功回执引用正式成果。
+暂存目录只放角色协议文件，原始证据和辅助材料保存在轮次目录。Worker 正常退出且归属进程结束后，Runtime 集中验证交付。有效正文遇到结构问题时，同一角色可在原暂存目录补交一次。修复仅接收错误、草稿路径与补交指令，保留原实测。超时、异常退出、制品丢失或再次交付失败会终止调用。实验正确性失败进入结果证据，由 Expert 裁决。原始 stdout/stderr 留在日志。每次调用的 Prompt、日志、Trace、回执及失败草稿在轮次 `.attempts/` 内按次保存，成功回执引用正式成果。
 
 ### Worker configuration migration
 

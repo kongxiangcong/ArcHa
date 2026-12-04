@@ -89,6 +89,19 @@ class TopicEngine:
         directory = w.path / 'steps' / f'step-{status["current_round"]:02d}'
         directory.mkdir(exist_ok=True)
         expert = role.startswith('expert')
+        git_worktrees = (w.path / '.git-worktrees').exists()
+        baseline = status['baseline_ref']
+        candidate = None
+        if role == 'executor':
+            if git_worktrees:
+                baseline = w.git_baseline(baseline)
+                if candidates.mode(directory / 'probe.md'):
+                    candidate = candidates.Candidate(w, directory, base=baseline)
+                    candidate.prepare()
+                elif (directory / 'candidate.json').exists():
+                    raise ValueError('started candidate requires its original worktree probe')
+            elif baseline is not None:
+                w.check_reference(baseline, f'{directory}: current baseline')
         stage = directory / ('.staging.expert' if expert else '.staging.executor')
         stage.mkdir()
         if expert:
@@ -96,13 +109,6 @@ class TopicEngine:
             output_file = state_file if role == 'expert_finalize' else stage / 'probe.md'
         else:
             state_file, output_file = w.path / 'STATE.md', stage / 'result.md'
-        candidate = None
-        if role == 'executor' and (w.path / '.git-worktrees').exists():
-            if candidates.mode(directory / 'probe.md'):
-                candidate = candidates.Candidate(w, directory, create=True)
-                candidate.prepare()
-            elif (directory / 'candidate.json').exists():
-                raise ValueError('started candidate requires its original worktree probe')
         finalize = role == 'expert_finalize'
         review = None
         if expert:
@@ -117,7 +123,7 @@ class TopicEngine:
             body = output_file
             targets = [directory / name for name in ('result.md', 'outcome.json', 'candidate.json', 'candidate.patch')]
         message = prompt(w, role, directory, state_file, output_file, status=status, review=review,
-                         candidate=candidate)
+                         candidate=candidate, baseline=baseline)
         original_body = None
         for repair in (False, True):
             check_stop(w)
@@ -131,7 +137,7 @@ class TopicEngine:
                 if expert:
                     commit = w.prepare_expert(directory, status['max_rounds'], finalize=finalize, revise=revise)
                 else:
-                    w.prepare_result(directory)
+                    w.prepare_result(directory, baseline, candidate)
             except DeliveryError as exc:
                 attempt.preserve_draft(stage, exc)
                 if repair:
@@ -141,7 +147,8 @@ class TopicEngine:
                     draft_text(original_body)
                 except DeliveryError:
                     raise exc from None
-                message = repair_prompt(role, body, exc, git_worktrees=(w.path / '.git-worktrees').exists())
+                message = repair_prompt(role, body, exc, git_worktrees=git_worktrees,
+                                        needs_verdict=bool(review and status['pending_verdict']))
             except (OSError, ValueError) as exc:
                 attempt.preserve_draft(stage, exc)
                 raise
@@ -159,10 +166,13 @@ class TopicEngine:
         return w.status()
 
 
-def repair_prompt(role, body, error, *, git_worktrees):
+def repair_prompt(role, body, error, *, git_worktrees, needs_verdict):
     if role.startswith('expert'):
-        contract = ('Write decision.json as a JSON object with status. Include verdict (accept or reject and a '
-                    'nonempty reason) when reviewing a candidate. Include policy_state only if already decided.')
+        contract = 'Write decision.json as a JSON object with status. Include policy_state only if already decided.'
+        if needs_verdict:
+            contract += ' Include verdict with accept or reject and a nonempty reason.'
+        else:
+            contract += ' Do not include verdict for this turn.'
         if role != 'expert_finalize':
             contract += ' IN_PROGRESS requires a probe.md.'
     else:
@@ -171,4 +181,6 @@ def repair_prompt(role, body, error, *, git_worktrees):
             contract += ' Candidate outcomes require baseline_ref and candidate_ref for the measured comparison.'
     return (f'Role: {role}\nTask: repair delivery\nError: {error}\n'
             f'Existing draft body: {body}\nDeliver the required files in {body.parent}.\n{contract}\n'
+            f'Reserve the staging directory for the declared delivery files. Move any existing supporting '
+            f'material to {body.parent.parent}.\n'
             'Fix only the delivery error. Preserve the draft body and measured facts. Do not rerun the experiment.\n')

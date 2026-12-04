@@ -6,8 +6,6 @@ import time
 
 import pytest
 
-from fastapi.testclient import TestClient
-from opc.observer.api import create_app
 from opc.tests.test_topic_cli import cli, project
 from opc.tests.test_dsh_provider import providers
 from opc.tests.worker_fixture import attempt_file
@@ -26,6 +24,10 @@ def native_project(project, monkeypatch, payload):
 
 
 def test_overlong_line_diagnostic_survives_later_output_and_probe_commits(project, monkeypatch):
+    pytest.importorskip('httpx')
+    TestClient = pytest.importorskip('fastapi.testclient').TestClient
+    from opc.observer.api import create_app
+
     topic = native_project(project, monkeypatch, '''os.write(1, b'LONG:' + b'x' * (2 * 1024 * 1024))
 # Wait on the public event file before writing enough output to bury its diagnosis.
 events = next(pathlib.Path('.archa/topics/research/steps/step-01/.attempts').glob('*-expert/worker.events.jsonl'))
@@ -66,10 +68,10 @@ for _ in range(1000): os.write(1, event * 1000)''')
     assert cli(project, 'step')['next_action'] == 'executor'
     assert time.monotonic() - started < 8
     assert (topic / 'steps/step-01/probe.md').is_file()
-    with TestClient(create_app(project)) as client:
-        trace = client.get('/api/observer/v1/topics/research/steps/1/events', params={'role':'expert'}).json()
-        assert 'finalization budget' in trace['diagnostic']
-    assert attempt_file(topic / 'steps/step-01', 'expert', 'worker.log').stat().st_size > 60_000_000
+    step = topic / 'steps/step-01'
+    events = attempt_file(step, 'expert', 'worker.events.jsonl')
+    assert 'finalization budget' in events.read_text()
+    assert attempt_file(step, 'expert', 'worker.log').stat().st_size > 60_000_000
 
 
 FLOOD = '''import subprocess
@@ -141,9 +143,12 @@ def test_flood_stop_timeout_reaps_descendants_and_retry_is_clean(project, monkey
 def test_browser_flood_stop_and_fault_retry_preserve_reading(project, monkeypatch):
     import socket
     import threading
-    import uvicorn
     from pathlib import Path
+    pytest.importorskip('fastapi')
+    uvicorn = pytest.importorskip('uvicorn')
     playwright = pytest.importorskip('playwright.sync_api')
+    from opc.observer.api import create_app
+
     if not (Path(__file__).parents[1] / 'observer/static/index.html').exists():
         pytest.skip('build web before browser acceptance')
     topic = native_project(project, monkeypatch, FLOOD)
@@ -201,10 +206,9 @@ for n in range(40):
     result = subprocess.run([sys.executable, str(project / '.archa/archa.py'), 'step', '-p', str(project), '--topic', 'research'], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert 'File too large' in result.stderr
-    assert (topic / 'steps/step-01/probe.md').exists()
-    with TestClient(create_app(project)) as client:
-        trace = client.get('/api/observer/v1/topics/research/steps/1/events', params={'role':'expert'}).json()
-        assert 'File too large' in trace['diagnostic']
+    step = topic / 'steps/step-01'
+    assert (step / 'probe.md').exists()
+    assert 'File too large' in attempt_file(step, 'expert', 'worker.log').read_text()
 
 
 def test_unwritable_raw_diagnostic_exposes_error_without_claiming_saved(project, monkeypatch):

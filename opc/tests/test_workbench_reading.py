@@ -3,6 +3,9 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+pytest.importorskip('fastapi')
+pytest.importorskip('httpx')
 from fastapi.testclient import TestClient
 from opc.core.workspace import TopicWorkspace
 from opc.observer.api import create_app
@@ -184,6 +187,41 @@ def test_publication_keeps_partial_result_and_review_out_of_materials(project):
         detail = client.get(prefix + '/topics/research').json()
         assert detail['publishing'] is False
         assert 'decision.json' in {item['name'] for item in detail['rounds'][0]['materials']}
+
+
+@pytest.mark.parametrize('route', ['materials', 'topics/research'])
+def test_observer_never_exposes_state_replaced_during_a_request(project, monkeypatch, route):
+    cli(project, 'init', '--goal', 'Inspect evidence', '--max-rounds', '1')
+    scripted(project)
+    cli(project, 'step')
+    cli(project, 'step')
+    relative = '.archa/topics/research/STATE.md'
+    state = project / relative
+    read = Path.open
+    state_reads = 0
+    trigger_read = 1 if route == 'materials' else 2
+
+    def open_file(path, *args, **kwargs):
+        nonlocal state_reads
+        mode = args[0] if args else kwargs.get('mode', 'r')
+        # The detail route reads the STATE header before reading its excerpt.
+        if path == state and mode == ('rb' if route == 'materials' else 'r'):
+            state_reads += 1
+            if state_reads == trigger_read:
+                crash_step(project, 'after-STATE.md')
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', open_file)
+    with TestClient(create_app(project)) as client:
+        response = client.get('/api/observer/v1/' + route, params={'path': relative})
+    assert state_reads >= trigger_read
+    if route == 'materials':
+        assert response.status_code == 404
+    else:
+        assert response.status_code == 200
+        detail = response.json()
+        assert detail['publishing'] and detail['status'] == 'IN_PROGRESS'
+        assert 'STATE.md' not in {item['name'] for item in detail['materials']}
 
 
 def test_observer_exposes_each_failed_attempt_and_resolves_latest_trace(project):

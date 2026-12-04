@@ -1,13 +1,12 @@
 """Formal publication wait through the deployed CLI and Observer HTTP."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import subprocess
 import sys
 import time
 
-from fastapi.testclient import TestClient
 import pytest
 
-from opc.observer.api import create_app
 from opc.tests.test_topic_cli import cli, project, scripted
 from opc.tests.test_topic_recovery import crash_step
 from opc.tests.worker_fixture import custom
@@ -28,7 +27,42 @@ def test_deployed_status_wait_times_out_without_change(project):
     assert waiting['timed_out'] is True
 
 
+def test_wait_does_not_repeatedly_read_unchanged_round_documents(project):
+    cli(project, 'init', '--goal', 'Observe evidence')
+    scripted(project)
+    for _ in range(3):
+        cli(project, 'step')
+    code = '''
+import collections, json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from opc.cli import main
+read = pathlib.Path.read_text
+reads = collections.Counter()
+def track(path, *args, **kwargs):
+    if path.name in ('probe.md', 'result.md'):
+        reads[f'{path.parent.name}/{path.name}'] += 1
+    return read(path, *args, **kwargs)
+pathlib.Path.read_text = track
+result = main(['status', '-p', sys.argv[2], '--topic', 'research', '--after-seq', '2', '--timeout', '.55'])
+print(json.dumps(reads), file=sys.stderr)
+raise SystemExit(result)
+'''
+    waiting = subprocess.run([sys.executable, '-c', code, str(project / '.archa/runtime'), str(project)],
+                             capture_output=True, text=True)
+    assert waiting.returncode == 0, waiting.stderr
+    assert json.loads(waiting.stdout)['timed_out']
+    assert json.loads(waiting.stderr) == {'step-01/probe.md': 1, 'step-01/result.md': 1, 'step-02/probe.md': 1}
+
+    old_probe = project / '.archa/topics/research/steps/step-01/probe.md'
+    old_probe.write_text(' \n')
+    assert 'empty committed document' in cli(project, 'status', '--timeout', '.25', ok=False)
+
+
 def test_observer_replays_formal_diagnostic_history_after_recovery_and_budget_change(project):
+    pytest.importorskip('httpx')
+    TestClient = pytest.importorskip('fastapi.testclient').TestClient
+    from opc.observer.api import create_app
+
     cli(project, 'init', '--goal', 'Observe evidence', '--max-rounds', '1')
     scripted(project)
     cli(project, 'step')

@@ -46,6 +46,14 @@ def draft_json(path):
     return data
 
 
+def check_stage(stage, names):
+    unexpected = sorted(path for path in stage.iterdir() if path.name not in names)
+    if unexpected:
+        entries = ', '.join(map(str, unexpected))
+        raise DeliveryError(f'undeclared staged material: {entries}. '
+                            f'Move supporting material to the round directory {stage.parent}.')
+
+
 def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
@@ -72,10 +80,36 @@ def extract_handoff(text):
     if heading is None:
         return None
     body = text[heading.end():]
-    end = re.search(r'(?m)^#{1,2}[ \t]+', body)
-    section = body[:end.start()] if end else body
-    if section.strip():
-        return heading[1] + section
+    fence = ''
+    for line in re.finditer(r'(?m)^ {0,3}(`{3,}|~{3,})([^\n]*)|^#{1,2}[ \t]+', body):
+        marks, rest = line.groups()
+        if fence:
+            if marks and marks.startswith(fence) and not rest.strip():
+                fence = ''
+        elif marks:
+            if marks[0] != '`' or '`' not in rest:
+                fence = marks
+        else:
+            body = body[:line.start()]
+            break
+    if body.strip():
+        return heading[1] + body
+
+
+def committed_document(path, checked, *, handoff=False):
+    if checked is not None:
+        stat = path.stat()
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        previous = checked.get(path)
+        if previous is not None and previous[0] == stamp and (previous[1] or not handoff):
+            return previous[2]
+    text = path.read_text(encoding='utf-8')
+    if not text.strip():
+        raise ValueError('empty committed document: ' + str(path))
+    section = extract_handoff(text) if handoff else None
+    if checked is not None:
+        checked[path] = (stamp, handoff, section)
+    return section
 
 
 def parse_state(text):
@@ -170,7 +204,13 @@ class TopicWorkspace:
         return parse_state((self.path / 'STATE.md').read_text(encoding='utf-8'))
 
     def rounds(self):
+        rounds = self._rounds(self.prepared_publication())
+        self._round_documents(rounds)
+        return rounds
+
+    def _rounds(self, prepared):
         committed = []
+        hidden_result = prepared.parent if prepared is not None and prepared.name == RESULT_COMMIT else None
         for directory in sorted((self.path / 'steps').iterdir()):
             if not directory.is_dir() or not directory.name.startswith('step-'):
                 raise ValueError('invalid round directory: ' + directory.name)
@@ -178,35 +218,47 @@ class TopicWorkspace:
             if not suffix.isdigit() or int(suffix) <= 0 or suffix != f'{int(suffix):02d}':
                 raise ValueError('noncanonical round: ' + directory.name)
             probe, result = directory / 'probe.md', directory / 'result.md'
-            if result.exists() and not probe.exists():
+            has_result, has_probe = result.exists(), probe.exists()
+            if has_result and not has_probe:
                 raise ValueError('result without probe: ' + directory.name)
-            if probe.exists():
-                for file in (probe, result):
-                    if file.exists() and not file.read_text(encoding='utf-8').strip():
-                        raise ValueError('empty committed document: ' + str(file))
-                committed.append((int(suffix), result.exists() and not (directory / RESULT_COMMIT).exists()))
+            if has_probe:
+                committed.append((int(suffix), has_result and directory != hidden_result))
         committed.sort()
         for index, (number, complete) in enumerate(committed, 1):
             if number != index or (index < len(committed) and not complete):
                 raise ValueError('rounds must be contiguous with at most one pending probe')
         return committed
 
+    def _round_documents(self, rounds, checked=None):
+        latest_result = next((number for number, complete in reversed(rounds) if complete), None)
+        handoff = None
+        for number, complete in rounds:
+            directory = self.path / 'steps' / f'step-{number:02d}'
+            committed_document(directory / 'probe.md', checked)
+            if complete:
+                latest = number == latest_result
+                section = committed_document(directory / 'result.md', checked, handoff=latest)
+                if latest:
+                    handoff = section
+        return handoff
+
     def status(self):
         status, _ = self._observation()
         return status
 
-    def _observation(self):
+    def _observation(self, checked=None):
         while True:
             prepared = self.prepared_publication()
             state, budget = self.state()
-            rounds = self.rounds()
+            rounds = self._rounds(prepared)
+            handoff = self._round_documents(rounds, checked)
             published = list(self.published_rounds(rounds, prepared))
-            status = self._status(state, budget, rounds, prepared, published)
+            status = self._status(state, budget, rounds, prepared, published, handoff)
             # A commit marker fences reads of its official paths until publication completes.
             if prepared == self.prepared_publication():
                 return status, published
 
-    def _status(self, state, budget, rounds, prepared, published):
+    def _status(self, state, budget, rounds, prepared, published, handoff):
         completed = sum(complete for _, complete in rounds)
         if completed > budget or (rounds and not rounds[-1][1] and len(rounds) > budget):
             raise ValueError('MAX_ROUNDS does not cover committed rounds and pending probe')
@@ -230,7 +282,7 @@ class TopicWorkspace:
                     probe_breakpoint=debug and action == 'executor' and runtime['activity'] == 'idle' and not error,
                     topic=self.topic, status=state, max_rounds=budget, error=error,
                     completed_rounds=completed, next_action=action,
-                    current_round=current, publishing=prepared is not None,
+                    current_round=current, publishing=prepared is not None, handoff=handoff,
                     **self._progress(published, prepared, state, len(rounds)))
 
     def prepared_publication(self):
@@ -254,7 +306,7 @@ class TopicWorkspace:
     def _progress(self, published, prepared, state, round_count):
         reviewed = 0
         known = True
-        baseline = handoff = verdict = policy_state = None
+        baseline = verdict = policy_state = None
         pending = False
         review_pending = publication_review(prepared)
         for number, directory, outcome, decision in published:
@@ -278,18 +330,17 @@ class TopicWorkspace:
                     else:
                         candidate = json.loads((directory / 'candidate.json').read_text(encoding='utf-8'))
                         baseline = candidate['commit' if accepted else 'base']
-        if published:
-            directory = published[-1][1]
-            handoff = extract_handoff((directory / 'result.md').read_text(encoding='utf-8'))
         if baseline is None and known and (self.path / '.git-worktrees').is_file():
-            baseline = self.git_baseline()
+            config = json.loads((self.path / '.git-worktrees').read_text(encoding='utf-8'))
+            baseline = config.get('base') or self.git_baseline()
         return dict(reviewed_rounds=reviewed if known else None, pending_verdict=pending,
-                    baseline_ref=baseline, handoff=handoff, verdict=verdict,
+                    baseline_ref=baseline, verdict=verdict,
                     **({'policy_state': policy_state} if policy_state is not None else {}))
 
-    def git_baseline(self):
+    def git_baseline(self, expected=None):
         ref = json.loads((self.path / '.git-worktrees').read_text(encoding='utf-8'))['ref']
-        return candidates.git(self.project, 'rev-parse', '--verify', ref)
+        allowed = (expected,) if expected is not None else ()
+        return candidates.check_baseline(self.project, self.path, ref, allowed)
 
     def wait_for_publications(self, after_seq=0, timeout=0):
         if after_seq < 0:
@@ -297,8 +348,9 @@ class TopicWorkspace:
         if timeout < 0 or not math.isfinite(timeout):
             raise ValueError('timeout must be finite and nonnegative')
         deadline = time.monotonic() + timeout
+        checked = {}
         while True:
-            status, published = self._observation()
+            status, published = self._observation(checked)
             latest_seq, notifications = self._publication_notifications(published, after_seq)
             ready = status['error'] is not None or (
                 not status['publishing'] and (latest_seq > after_seq or status['status'] != 'IN_PROGRESS'))
@@ -333,24 +385,6 @@ class TopicWorkspace:
             if (following / 'probe.md').exists() and not (directory / 'decision.json').is_file():
                 raise ValueError(f'{directory}: missing decision.json; historical rounds cannot be continued')
 
-    def referenced_baseline(self, directory, *, include_initial=False):
-        """Read the baseline from completed reviews preceding this round."""
-        initial = None
-        for number in range(int(directory.name[5:]) - 1, 0, -1):
-            step = directory.with_name(f'step-{number:02d}')
-            decision = step / 'decision.json'
-            if not decision.is_file():
-                continue
-            verdict = json.loads(decision.read_text(encoding='utf-8')).get('verdict')
-            if not verdict:
-                continue
-            outcome = json.loads((step / 'outcome.json').read_text(encoding='utf-8'))
-            if verdict['decision'] == 'accept':
-                return outcome['candidate_ref']
-            if include_initial:
-                initial = outcome['baseline_ref']
-        return initial
-
     def check_reference(self, reference, context):
         if (not isinstance(reference, str) or not reference.strip()
                 or '\x00' in reference or reference.splitlines() != [reference]):
@@ -376,12 +410,6 @@ class TopicWorkspace:
             raise DeliveryError(f'{context}: reference must be relative to the topic or external: {reference!r}')
         return resolved
 
-    def executor_baseline(self, directory):
-        reference = self.referenced_baseline(directory, include_initial=True)
-        if reference is not None:
-            self.check_reference(reference, f'{directory}: current baseline')
-        return reference
-
     def resume(self, add_rounds=None):
         """Update user authorization under the caller's execution lifecycle lock."""
         if add_rounds is not None and (type(add_rounds) is not int or add_rounds <= 0):
@@ -406,6 +434,7 @@ class TopicWorkspace:
     def prepare_expert(self, directory, max_rounds, *, finalize=False, revise=False):
         """Validate the complete draft before entering recoverable publication."""
         stage = directory / '.staging.expert'
+        check_stage(stage, ('STATE.md', 'decision.json', 'probe.md'))
         text = draft_text(stage / 'STATE.md')
         decision_path = stage / 'decision.json'
         decision = draft_json(decision_path)
@@ -458,8 +487,9 @@ class TopicWorkspace:
         stage.rename(commit)
         return commit
 
-    def prepare_result(self, directory):
+    def prepare_result(self, directory, baseline_ref, candidate):
         stage = directory / '.staging.executor'
+        check_stage(stage, ('result.md', 'outcome.json'))
         draft_text(stage / 'result.md')
         outcome_path = stage / 'outcome.json'
         outcome = draft_json(outcome_path)
@@ -467,13 +497,13 @@ class TopicWorkspace:
         if kind not in ('diagnostic', 'candidate'):
             raise DeliveryError(f'{outcome_path}: kind must be diagnostic or candidate')
         candidate_record = directory / 'candidate.json'
-        has_candidate = candidate_record.exists() and not json.loads(candidate_record.read_text(encoding='utf-8')).get('resolved')
-        if kind == 'diagnostic' and has_candidate:
-            raise ValueError(f'{outcome_path}: an unresolved Git candidate cannot be published as diagnostic')
+        if kind == 'diagnostic' and candidate_record.exists():
+            git_candidate = candidates.Candidate(self, directory)
+            git_candidate.require_unchanged()
         published = {'kind': kind}
         if kind == 'candidate':
             if (self.path / '.git-worktrees').exists():
-                if not has_candidate:
+                if candidate is None:
                     raise ValueError(f'{outcome_path}: candidate requires a retained Git worktree')
             else:
                 baseline, reference = outcome.get('baseline_ref'), outcome.get('candidate_ref')
@@ -481,9 +511,8 @@ class TopicWorkspace:
                 reference_path = self.check_reference(reference, f'{outcome_path}: candidate_ref')
                 if baseline == reference or (baseline_path is not None and baseline_path == reference_path):
                     raise ValueError(f'{outcome_path}: baseline_ref and candidate_ref must be distinct')
-                accepted = self.referenced_baseline(directory)
-                if accepted is not None and baseline != accepted:
-                    raise ValueError(f'{outcome_path}: baseline_ref {baseline!r} must match accepted baseline {accepted!r}')
+                if baseline_ref is not None and baseline != baseline_ref:
+                    raise ValueError(f'{outcome_path}: baseline_ref {baseline!r} must match confirmed baseline {baseline_ref!r}')
                 published.update(baseline_ref=baseline, candidate_ref=reference)
         write_json(outcome_path, published)
         stage.rename(directory / RESULT_COMMIT)
@@ -569,11 +598,22 @@ class TopicWorkspace:
 
     def publish_result(self, directory):
         commit = directory / RESULT_COMMIT
-        outcome = commit / 'outcome.json'
-        if outcome.exists():
-            if (self.path / '.git-worktrees').exists() and json.loads(outcome.read_text(encoding='utf-8'))['kind'] == 'candidate':
-                candidates.Candidate(self, directory).snapshot()
-            os.replace(outcome, directory / outcome.name)
+        staged = commit / 'outcome.json'
+        published = directory / staged.name
+        outcome = staged if staged.exists() else published
+        if (self.path / '.git-worktrees').exists():
+            kind = json.loads(outcome.read_text(encoding='utf-8'))['kind']
+            if kind == 'candidate':
+                git_candidate = candidates.Candidate(self, directory)
+                git_candidate.check_baseline(git_candidate.data['base'])
+                if outcome == staged:
+                    git_candidate.snapshot()
+                else:
+                    git_candidate.require_snapshot()
+            elif (directory / 'candidate.json').exists():
+                candidates.Candidate(self, directory).discard_unchanged()
+        if outcome == staged:
+            os.replace(staged, published)
         result = commit / 'result.md'
         if result.exists():
             os.replace(result, directory / result.name)

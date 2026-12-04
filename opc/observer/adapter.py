@@ -22,8 +22,7 @@ def attempt_material(parts):
             or (len(tail) == 2 and tail[0] == 'drafts' and tail[1] in DRAFTS))
 
 
-def unpublished_materials(workspace):
-    marker = workspace.prepared_publication()
+def unpublished_materials(workspace, marker):
     if marker is None:
         return set()
     directory = marker.parent
@@ -103,8 +102,14 @@ class ObserverAdapter:
 
     def detail(self, topic):
         workspace = self.workspace(topic)
+        while True:
+            marker = workspace.prepared_publication()
+            detail = self._detail(workspace, unpublished_materials(workspace, marker))
+            if marker == workspace.prepared_publication():
+                return detail
+
+    def _detail(self, workspace, unpublished):
         value = workspace.status()
-        unpublished = unpublished_materials(workspace)
         rounds = []
         for directory in sorted((workspace.path / 'steps').iterdir()):
             number = int(directory.name[5:])
@@ -224,11 +229,12 @@ class ObserverAdapter:
     def content(self, path, offset=0, limit=262144):
         candidate = self.readable_path(path)
         relative = candidate.relative_to(self.root)
+        workspace = None
         if (relative.parts[:2] == ('.archa', 'topics') and len(relative.parts) >= 4
                 and relative.name in {'STATE.md', 'probe.md', 'result.md', 'outcome.json',
                                       'decision.json', 'candidate.json', 'candidate.patch'}):
             workspace = TopicWorkspace(self.root, relative.parts[2])
-            if candidate in unpublished_materials(workspace):
+            if candidate in unpublished_materials(workspace, workspace.prepared_publication()):
                 raise ObserverError(404, 'not_found', 'Material publication is pending')
         with candidate.open('rb') as stream:
             stat = os.fstat(stream.fileno())
@@ -245,6 +251,8 @@ class ObserverAdapter:
                 chunk += extra
                 text += decoder.decode(extra, final=False)
             more = bool(stream.read(1))
+        if workspace and candidate in unpublished_materials(workspace, workspace.prepared_publication()):
+            raise ObserverError(404, 'not_found', 'Material publication is pending')
         pending = decoder.getstate()[0]
         return dict(path=relative.as_posix(), text=text,
                     **({'file_id': f'{stat.st_dev}:{stat.st_ino}'} if candidate.suffix == '.log' else {}),

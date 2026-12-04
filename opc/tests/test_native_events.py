@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 import pytest
+pytest.importorskip('fastapi')
+pytest.importorskip('httpx')
 from fastapi.testclient import TestClient
 from opc.observer.api import create_app
 from opc.tests.test_topic_cli import TELEMETRY_WRITE_FAULT, cli, faulted_step, project
@@ -114,7 +116,7 @@ def test_native_tool_rows_append_in_open_browser(project, monkeypatch):
     import sys
     import threading
     import time
-    import uvicorn
+    uvicorn = pytest.importorskip('uvicorn')
     playwright_api = pytest.importorskip('playwright.sync_api')
     sync_playwright, expect = playwright_api.sync_playwright, playwright_api.expect
     if not (Path(__file__).parents[1] / 'observer/static/index.html').is_file():

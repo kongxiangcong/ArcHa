@@ -7,6 +7,7 @@ EXPERT = """- Keep STATE current: baseline, facts and evidence paths, explanatio
 - Give the probe's question, hypothesis and supporting evidence or rationale. State its scope and why the answer matters. Use the simplest sufficient method, list actions separately and say when to stop if later work depends on a finding.
 - Specify evidence and checks due this round. For authorized interventions, verify effect, correctness and goal benefit. Account for tests required by the goal before declaring completion.
 - Close branches with scoped reasons and reopen conditions. Change assumptions only within GOAL's authorization. Before BLOCKED, explain missing conditions and why no alternative remains. COMPLETED requires meeting the goal and does not authorize merge or publication.
+- Review existing evidence and specify any next experiment in the probe. Do not run the next experiment. Execution belongs to the Executor.
 - Preserve the goal, budget and completed rounds."""
 
 EXECUTOR = """- Execute the current probe within the goal's authorization. Run checks due this round and record outcomes or missing conditions.
@@ -21,7 +22,7 @@ def _section(tag, body):
     return f'<{tag}>\n{body}\n</{tag}>'
 
 
-def prompt(workspace, role, directory, state_file, output_file, *, status, review, candidate):
+def prompt(workspace, role, directory, state_file, output_file, *, status, review, candidate, baseline):
     topic = workspace.path
     expert = role.startswith('expert')
     parts = [f'Role: {role}', f'History (read only as needed): {topic / "steps"}']
@@ -40,16 +41,13 @@ def prompt(workspace, role, directory, state_file, output_file, *, status, revie
                              'for source edits or WORKSPACE: read-only for investigation.')
         else:
             if candidate is not None:
-                baseline = candidate.data['base']
                 retention = ('Edit only the current detached worktree. Leave the tested source intact for Expert review. '
-                             f'Keep evidence outside the worktree in {directory}. ArcHa snapshots Git-trackable files, '
+                             'ArcHa snapshots Git-trackable files, '
                              'including new files. Explicitly stage any required ignored source.')
             else:
-                baseline = workspace.git_baseline()
                 parts.append('Read-only probe: inspect baseline source at this commit and leave project source intact.')
             parts.append(f'Current baseline: {baseline}')
     elif not expert:
-        baseline = workspace.executor_baseline(directory)
         if baseline is None:
             parts.append("Use the initial baseline specified in the topic's goal and environment entry.")
         else:
@@ -57,18 +55,24 @@ def prompt(workspace, role, directory, state_file, output_file, *, status, revie
     if expert:
         parts.append(f'Write the cognitive body to {state_file}. ArcHa writes the heading, STATUS and MAX_ROUNDS. '
                      f'Write {state_file.parent / "decision.json"} as a JSON object with status. '
-                     'Include verdict only when reviewing a candidate. Include policy_state only for a review whose goal calls for a snapshot.')
+                     'Include policy_state only for a review whose goal calls for a snapshot.')
+        if not review:
+            parts.append('Do not include verdict when there is no result under review.')
     else:
         delivery = f'Write the result to {output_file}. Write {output_file.parent / "outcome.json"} as a JSON object'
         if git_mode:
-            kind = 'candidate' if candidate is not None else 'diagnostic'
-            parts.append(f'{delivery} with kind "{kind}". Keep supporting evidence in {directory}.')
+            if candidate is not None:
+                parts.append(f'{delivery} with kind "candidate" if the detached worktree retains changes. '
+                             'Use kind "diagnostic" only if its HEAD is still at the baseline and the worktree is clean.')
+            else:
+                parts.append(f'{delivery} with kind "diagnostic".')
         else:
             parts.append(f'{delivery} with kind "diagnostic" or "candidate". A candidate requires '
                          'distinct baseline_ref and candidate_ref for the preserved baseline and isolated '
                          f'tested artifact. Resolve local references relative to {topic}. If an in-place '
-                         'change cannot preserve both, report the limitation as a diagnostic result. '
-                         f'Keep supporting evidence in {directory}.')
+                         'change cannot preserve both, report the limitation as a diagnostic result.')
+    parts.append(f'Reserve {output_file.parent} for the declared delivery files. '
+                 f'Keep raw evidence and other supporting material in the round directory {directory}.')
     parts.extend([
         _section('role_instructions', EXPERT if expert else EXECUTOR.format(retention=retention)),
         _section('goal', (topic / 'GOAL.md').read_text()),
@@ -119,6 +123,8 @@ def _review_context(workspace, review, status, git_mode):
             parts.append(f'Resolve local baseline_ref and candidate_ref relative to {workspace.path}.')
         parts.append('In decision.json include a verdict object with decision ("accept" or "reject") '
                      'and a nonempty reason grounded in the checks and goal criteria.')
+    else:
+        parts.append('Do not include verdict in decision.json for a diagnostic result.')
     if 'policy_state' in status:
         parts.append(_section('policy_state', json.dumps(status['policy_state'], ensure_ascii=False)))
     if status['handoff'] is not None:
