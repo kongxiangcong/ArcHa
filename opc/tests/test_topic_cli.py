@@ -1,5 +1,5 @@
 """Topic behavior through the independently deployed project-local CLI."""
-from opc.tests.worker_fixture import custom
+from opc.tests.worker_fixture import attempt_file, custom
 import json
 import os
 from pathlib import Path
@@ -37,6 +37,26 @@ def cli(project, *args, ok=True):
 def scripted(project):
     config = {role: custom() for role in ('expert', 'executor')}
     (project / '.archa/workers.json').write_text(json.dumps(config))
+
+
+def faulted_step(project, fault):
+    code = """import os, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from opc.cli import main
+""" + fault + """
+raise SystemExit(main(['step', '-p', sys.argv[2], '--topic', 'research']))
+"""
+    return subprocess.run([sys.executable, '-c', code, str(project / '.archa/runtime'), str(project)],
+                          cwd=project, capture_output=True, text=True)
+
+
+TELEMETRY_WRITE_FAULT = """replace = os.replace
+def fail_trace(source, target):
+    if pathlib.Path(target).name == 'worker.events.jsonl':
+        raise PermissionError('test trace is unwritable')
+    return replace(source, target)
+os.replace = fail_trace
+"""
 
 
 def test_deployed_topic_handoff(project):
@@ -179,7 +199,7 @@ else:
     assert cli(project, 'step')['completed_rounds'] == 1
     step = project / '.archa/topics/research/steps/step-01'
     assert (step / 'result.md').read_text() == 'Actual observation\n'
-    assert 'Diagnostic only' in (step / '.executor.log').read_text()
+    assert 'Diagnostic only' in attempt_file(step, 'executor', 'worker.log').read_text()
 
 
 @pytest.mark.parametrize(('change', 'message'), [
@@ -232,8 +252,10 @@ def test_executor_failures_preserve_logs_without_publishing(project, body, messa
     assert status['completed_rounds'] == 0
     step = project / '.archa/topics/research/steps/step-01'
     assert not (step / 'result.md').exists()
+    receipt, = (step / '.attempts').glob('*-executor/receipt.json')
+    assert json.loads(receipt.read_text())['publication']['status'] == 'failed'
     if message == 'timed out':
-        assert 'before timeout' in (step / '.executor.log').read_text()
+        assert 'before timeout' in attempt_file(step, 'executor', 'worker.log').read_text()
 
 
 def test_retry_cannot_publish_previous_failed_result(project):
@@ -279,8 +301,9 @@ def test_streamed_logs_and_descendants_finish_before_result_publish(project, par
     try:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            log = step / '.executor.log'
-            if log.exists() and 'visible while running' in log.read_text():
+            logs = list((step / '.attempts').glob('*-executor/worker.log'))
+            if logs and 'visible while running' in logs[-1].read_text():
+                log = logs[-1]
                 break
             time.sleep(.01)
         assert process.poll() is None
@@ -359,7 +382,7 @@ def test_expert_must_write_state_before_publishing(project, finalize):
     step = topic / 'steps/step-01'
     if not finalize:
         assert not (step / 'probe.md').exists()
-    log = step / ('.expert_finalize.log' if finalize else '.expert.log')
+    log = attempt_file(step, 'expert_finalize' if finalize else 'expert', 'worker.log')
     assert 'Expert exited without updating state' in log.read_text()
 
 
@@ -594,7 +617,7 @@ pathlib.Path(sys.argv[2]).write_text('Long stdin probe')
                         '{topic_dir}/STATE.md', '{prompt_file}', '{model}', '{workdir}']}
     (project / '.archa/workers.json').write_text(json.dumps({'expert': spec, 'executor': custom()}))
     assert cli(project, 'step')['next_action'] == 'executor'
-    assert not list(topic.rglob('*.prompt.md'))
+    assert '证据' in attempt_file(topic / 'steps/step-01', 'expert', 'prompt.md').read_text()
     assert (topic / 'steps/step-01/probe.md').read_text() == 'Long stdin probe'
 
 
@@ -603,14 +626,14 @@ def test_deployed_lifecycle_distinguishes_process_and_publication(project):
     scripted(project)
     cli(project, 'step')
     step = project / '.archa/topics/research/steps/step-01'
-    events = [json.loads(line) for line in (step / '.expert.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(step, 'expert', 'worker.events.jsonl').read_text().splitlines()]
     assert [event['title'] for event in events] == ['started', 'completed']
     assert set(events[0]) == {'seq', 'ts', 'kind', 'title', 'status', 'detail'}
     assert 'custom' in events[0]['detail']
     config = {'expert': custom(), 'executor': {'provider': 'custom', 'command': [sys.executable, '-c', 'print("no artifact")']}}
     (project / '.archa/workers.json').write_text(json.dumps(config))
     assert 'missing or blank' in cli(project, 'step', ok=False)
-    events = [json.loads(line) for line in (step / '.executor.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(step, 'executor', 'worker.events.jsonl').read_text().splitlines()]
     assert events[-1]['title'] == 'completed'
     assert 'exit_code=0' in events[-1]['detail']
     assert not (step / 'result.md').exists()
@@ -627,7 +650,7 @@ def test_deployed_process_failure_trace(project, body, outcome):
         'executor': custom()}))
     cli(project, 'step', ok=False)
     step = project / '.archa/topics/research/steps/step-01'
-    events = [json.loads(line) for line in (step / '.expert.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(step, 'expert', 'worker.events.jsonl').read_text().splitlines()]
     assert events[-1]['title'] == outcome and events[-1]['status'] == 'error'
     assert not (step / 'probe.md').exists()
 
@@ -636,34 +659,33 @@ def test_deployed_trace_failure_does_not_prevent_publication(project):
     cli(project, 'init', '--goal', 'Trace fault')
     scripted(project)
     step = project / '.archa/topics/research/steps/step-01'
-    step.mkdir()
-    # File boundary failure: the event destination cannot be atomically replaced.
-    (step / '.expert.events.jsonl').mkdir()
-    result = subprocess.run([sys.executable, str(project / '.archa/archa.py'), 'step', '-p', str(project), '--topic', 'research'], capture_output=True, text=True)
+    result = faulted_step(project, TELEMETRY_WRITE_FAULT)
     assert result.returncode == 0, result.stderr
     assert 'Telemetry incomplete:' in result.stderr
-    assert 'Telemetry incomplete:' in (step / '.expert.log').read_text()
+    assert 'Telemetry incomplete:' in attempt_file(step, 'expert', 'worker.log').read_text()
     assert (step / 'probe.md').exists()
 
 
-def test_deployed_four_roles_replace_only_their_own_stream(project):
+def test_deployed_four_roles_keep_separate_attempt_streams(project):
     cli(project, 'init', '--goal', 'Four roles', '--max-rounds', '1')
     scripted(project)
     cli(project, 'run', '--debug-probes')
     step = project / '.archa/topics/research/steps/step-01'
-    expert = (step / '.expert.events.jsonl').read_bytes()
+    expert = attempt_file(step, 'expert', 'worker.events.jsonl').read_bytes()
     for attempt in range(2):
         cli(project, 'revise', '--feedback', 'Keep the baseline')
-        events = [json.loads(line) for line in (step / '.expert_revise.events.jsonl').read_text().splitlines()]
+        path = attempt_file(step, 'expert_revise', 'worker.events.jsonl')
+        events = [json.loads(line) for line in path.read_text().splitlines()]
         assert [event['seq'] for event in events] == [1, 2]
         if attempt:
-            assert events[0]['ts'] != previous
-        previous = events[0]['ts']
+            assert events[0]['ts'] != previous[0]['ts']
+            assert [json.loads(line) for line in previous_path.read_text().splitlines()] == previous
+        previous, previous_path = events, path
     cli(project, 'step')
     cli(project, 'step')
-    assert (step / '.expert.events.jsonl').read_bytes() == expert
+    assert attempt_file(step, 'expert', 'worker.events.jsonl').read_bytes() == expert
     for role in ('expert', 'executor', 'expert_revise', 'expert_finalize'):
-        events = [json.loads(line) for line in (step / f'.{role}.events.jsonl').read_text().splitlines()]
+        events = [json.loads(line) for line in attempt_file(step, role, 'worker.events.jsonl').read_text().splitlines()]
         assert events[-1]['title'] == 'completed'
     assert not (step.parent / 'step-02').exists()
 
@@ -674,6 +696,6 @@ def test_deployed_startup_failure_has_actual_context(project):
         'expert': {'provider': 'custom', 'command': [str(project / 'missing-worker')]},
         'executor': custom()}))
     assert 'missing-worker' in cli(project, 'step', ok=False)
-    events = [json.loads(line) for line in (project / '.archa/topics/research/steps/step-01/.expert.events.jsonl').read_text().splitlines()]
+    events = [json.loads(line) for line in attempt_file(project / '.archa/topics/research/steps/step-01', 'expert', 'worker.events.jsonl').read_text().splitlines()]
     assert events[-1]['title'] == 'failed'
     assert 'missing-worker' in events[-1]['detail']

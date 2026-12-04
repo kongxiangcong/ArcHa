@@ -9,6 +9,10 @@ def custom():
             '{topic_dir}', '{state_file}', '{output_file}']}
 
 
+def attempt_file(step, role, name):
+    return sorted((step / '.attempts').glob(f'*-{role}'))[-1] / name
+
+
 if __name__ == '__main__':
     topic, state, output = map(Path, sys.argv[1:])
     prompt = sys.stdin.read()

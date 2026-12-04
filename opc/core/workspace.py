@@ -7,6 +7,7 @@ import re
 import shutil
 
 from . import candidates
+from .attempts import Attempt, attempt_paths
 from .platform import lock_writer, unlock_writer
 from ..scaffold.templates import STATE, goal_template
 
@@ -313,6 +314,10 @@ class TopicWorkspace:
     def recover(self, *, publish=True):
         """Under the writer lock, after owned processes have ended, finish publication."""
         for directory in sorted((self.path / "steps").glob("step-*")):
+            attempts = attempt_paths(directory)
+            attempt = Attempt(attempts[-1]) if attempts else None
+            publication = (attempt.read()['publication']['status']
+                           if attempt and attempt.receipt.exists() else None)
             if publish:
                 try:
                     for name in (EXPERT_COMMIT, REVIEW_COMMIT):
@@ -321,13 +326,23 @@ class TopicWorkspace:
                     if (directory / RESULT_COMMIT).exists():
                         self.publish_result(directory)
                 except (OSError, ValueError) as exc:
+                    if publication == 'pending':
+                        attempt.publication_failed(exc)
                     # Recovery precedes creation of the new execution record.
                     (self.path / '.last-error').write_text(str(exc), encoding='utf-8')
                     raise
-            for name in ('.staging.expert', '.staging.executor'):
+            stages = ('.staging.expert', '.staging.executor')
+            staged = False
+            for name in stages:
                 stage = directory / name
                 if stage.exists():
+                    staged = True
+                    if publication in ('unsubmitted', 'pending'):
+                        attempt.preserve_draft(stage, 'Interrupted before delivery was prepared', interrupted=True)
                     shutil.rmtree(stage)
+            if publication == 'pending' and not staged and not any(
+                    (directory / name).exists() for name in (EXPERT_COMMIT, REVIEW_COMMIT, RESULT_COMMIT)):
+                attempt.published(self.project)
             for name in (".expert.prompt.md",
                          ".executor.prompt.md", ".expert_finalize.prompt.md", ".expert_revise.prompt.md"):
                 (directory / name).unlink(missing_ok=True)

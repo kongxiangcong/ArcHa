@@ -17,6 +17,7 @@ export function Inspector({
   const [tab, setTab] = useState(target.tab);
   const [selectedPath, setPath] = useState(target.path);
   const [role, setRole] = useState<Role>(target.role || "expert");
+  const [selectedAttempt, setAttempt] = useState<string>();
   const [copied, setCopied] = useState("");
   const panel = useRef<HTMLElement>(null);
   const round = d.rounds.find((r) => r.number === target.step);
@@ -48,6 +49,13 @@ export function Inspector({
       (r): r is Role => !!r,
     ),
   );
+  const attempts = round?.attempts.filter((item) => item.role === role) ?? [];
+  const attempt =
+    attempts.find((item) => item.id === selectedAttempt) ?? attempts.at(-1);
+  const openAttemptMaterial = (next: string) => {
+    open(next);
+    setTab("正文");
+  };
   return (
     <aside
       id="material-reader"
@@ -141,22 +149,70 @@ export function Inspector({
                 <button
                   key={r}
                   aria-pressed={r === role}
-                  onClick={() => setRole(r)}
+                  onClick={() => {
+                    setRole(r);
+                    setAttempt(undefined);
+                  }}
                 >
                   {roleNames[r]}
                 </button>
               ))}
             </nav>
+            {attempt && (
+              <>
+                <nav aria-label="调用尝试">
+                  {attempts.map((item, index) => (
+                    <button
+                      key={item.id}
+                      aria-pressed={item.id === attempt.id}
+                      onClick={() => setAttempt(item.id)}
+                    >
+                      {index + 1} · {item.repair ? "补交" : "调用"}
+                    </button>
+                  ))}
+                </nav>
+                <nav aria-label="尝试材料">
+                  <button
+                    onClick={() => openAttemptMaterial(attempt.prompt.path)}
+                  >
+                    Prompt
+                  </button>
+                  <button
+                    onClick={() => openAttemptMaterial(attempt.receipt.path)}
+                  >
+                    退出与发布回执
+                  </button>
+                  {attempt.drafts.map((material) => (
+                    <button
+                      key={material.path}
+                      onClick={() => openAttemptMaterial(material.path)}
+                    >
+                      草稿 · {material.name}
+                    </button>
+                  ))}
+                  {attempt.published.map((material) => (
+                    <button
+                      key={material.path}
+                      onClick={() => openAttemptMaterial(material.path)}
+                    >
+                      正式 · {material.name}
+                    </button>
+                  ))}
+                </nav>
+              </>
+            )}
             {round ? (
               <Trace
-                key={[round.number, role, tab].join("/")}
+                key={[round.number, role, attempt?.id, tab].join("/")}
                 topic={d.topic}
                 step={round.number}
                 role={role}
+                attempt={attempt?.id}
                 raw={tab === "原始日志"}
                 logPath={
                   tab === "原始日志"
-                    ? round.logs.find((l) => l.role === role)?.path
+                    ? (attempt?.log.path ??
+                      round.logs.find((l) => l.role === role)?.path)
                     : undefined
                 }
               />

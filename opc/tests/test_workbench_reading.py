@@ -1,8 +1,11 @@
 """Reading projections through the existing Observer HTTP boundary."""
+import json
+
 from fastapi.testclient import TestClient
 from opc.core.workspace import TopicWorkspace
 from opc.observer.api import create_app
 from opc.tests.test_topic_cli import cli, project, scripted
+from opc.tests.test_topic_attempts import executor, pending_probe
 from opc.tests.test_topic_recovery import crash_step
 
 
@@ -64,3 +67,58 @@ def test_publication_keeps_partial_result_and_review_out_of_materials(project):
         detail = client.get(prefix + '/topics/research').json()
         assert detail['publishing'] is False
         assert 'decision.json' in {item['name'] for item in detail['rounds'][0]['materials']}
+
+
+def test_observer_exposes_each_failed_attempt_and_resolves_latest_trace(project):
+    pending_probe(project)
+    executor(project, """
+import pathlib, sys
+output = pathlib.Path(sys.argv[1])
+repair = 'repair delivery' in sys.stdin.read()
+if not repair:
+    output.write_text('Measured exactly 21 samples.')
+print('repair raw output' if repair else 'original raw output')
+(output.parent / 'outcome.json').write_text('still broken' if repair else '{')
+""")
+    assert 'outcome.json' in cli(project, 'step', ok=False)
+    prefix = '/api/observer/v1'
+    with TestClient(create_app(project)) as client:
+        response = client.get(prefix + '/topics/research')
+        assert response.status_code == 200
+        detail = response.json()
+        assert detail['completed_rounds'] == 0
+        round_ = detail['rounds'][0]
+        original, repair = (item for item in round_['attempts'] if item['role'] == 'executor')
+        assert round_['latest_attempt'] == repair['id']
+        assert next(item for item in round_['logs'] if item['role'] == 'executor')['path'] == repair['log']['path']
+
+        def text(material):
+            response = client.get(prefix + '/materials', params={'path': material['path']})
+            assert response.status_code == 200
+            return response.json()['text']
+
+        for attempt, raw, control in [(original, 'original raw output', '{'),
+                                      (repair, 'repair raw output', 'still broken')]:
+            assert attempt['repair'] == (attempt is repair)
+            assert raw in text(attempt['log'])
+            receipt = json.loads(text(attempt['receipt']))
+            assert receipt['worker'] == {'status': 'completed', 'exit_code': 0}
+            assert receipt['publication']['status'] == 'failed'
+            assert 'outcome.json' in receipt['publication']['error']
+            drafts = {item['name']: text(item) for item in attempt['drafts']}
+            assert drafts == {'outcome.json': control, 'result.md': 'Measured exactly 21 samples.'}
+            assert attempt['published'] == []
+        assert 'Check unique evidence' in text(original['prompt'])
+        assert 'Check unique evidence' not in text(repair['prompt'])
+        assert 'repair delivery' in text(repair['prompt'])
+
+        url = prefix + '/topics/research/steps/1/events'
+        old = client.get(url, params={'role': 'executor', 'attempt': original['id']}).json()
+        last = client.get(url, params={'role': 'executor'}).json()
+        assert old['stream'] and last['stream'] and old['stream'] != last['stream']
+        assert last == client.get(url, params={'role': 'executor', 'attempt': repair['id']}).json()
+        assert 'completed' in text(original['trace'])
+        assert client.get(url, params={'role': 'expert', 'attempt': repair['id']}).status_code == 404
+        private = repair['receipt']['path'].replace('receipt.json', 'credentials.json')
+        (project / private).write_text('private data')
+        assert client.get(prefix + '/materials', params={'path': private}).status_code == 403

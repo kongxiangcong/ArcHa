@@ -48,7 +48,14 @@ export function Canvas({
   const current = d.execution?.round || d.current_round;
   const rounds = [...d.rounds];
   if (current && d.execution && !rounds.some((r) => r.number === current))
-    rounds.push({ number: current, completed: false, materials: [], logs: [] });
+    rounds.push({
+      number: current,
+      completed: false,
+      materials: [],
+      logs: [],
+      attempts: [],
+      latest_attempt: null,
+    });
   const connect = (from: string, to: string, animated: boolean) =>
     edges.push({
       id: from + "/" + to,

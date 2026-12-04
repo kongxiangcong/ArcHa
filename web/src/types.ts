@@ -40,11 +40,24 @@ export type Topic = {
   } | null;
   error?: string;
 };
+export type WorkerAttempt = {
+  id: string;
+  role: Role;
+  repair: boolean;
+  prompt: Material;
+  log: Material;
+  trace: Material | null;
+  receipt: Material;
+  drafts: Material[];
+  published: Material[];
+};
 export type Round = {
   number: number;
   completed: boolean;
   materials: Material[];
   logs: (Material & { role: Role })[];
+  attempts: WorkerAttempt[];
+  latest_attempt: string | null;
 };
 export type TopicDetail = Topic & {
   current_probe?: Material | null;
