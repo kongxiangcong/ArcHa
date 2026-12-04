@@ -1,6 +1,10 @@
 """Incremental trace contract through HTTP, with file-protocol producers."""
 import json
 import os
+
+import pytest
+pytest.importorskip('fastapi')
+pytest.importorskip('httpx')
 from fastapi.testclient import TestClient
 from opc.core.workspace import TopicWorkspace
 from opc.observer.api import create_app
