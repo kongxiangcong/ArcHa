@@ -99,7 +99,7 @@ def launch(request):
     elif spec['provider'] == 'dsh':
         argv = ['dsh', '--profile', 'headless']
         if spec['model']:
-            patch = request.prompt_file.with_suffix('.provider.yml')
+            patch = request.output_file.parent / '.dsh.provider.yml'
             plugin = patch.with_suffix('.mjs')
             try:
                 plugin.write_text(DSH_MODEL_OVERRIDE, encoding='utf-8')

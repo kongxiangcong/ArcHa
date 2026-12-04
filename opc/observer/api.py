@@ -68,8 +68,8 @@ def create_app(root: Path | str, demo=False, *, control=False, topics=None):
 
     @app.get(prefix + '/topics/{topic}/steps/{step}/events')
     def events(topic: str, step: int, role: Literal['expert', 'executor', 'expert_revise', 'expert_finalize'],
-               after_seq: int = Query(0, ge=0), stream: str | None = None):
-        return adapter.events(topic, step, role, after_seq, stream)
+               after_seq: int = Query(0, ge=0), stream: str | None = None, attempt: str | None = None):
+        return adapter.events(topic, step, role, after_seq, stream, attempt)
 
     def controlled_workspace(topic):
         if not control or demo:

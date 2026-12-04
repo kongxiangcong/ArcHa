@@ -1,5 +1,5 @@
 """Crash at filesystem publication boundaries; restart the deployed CLI."""
-from opc.tests.worker_fixture import custom
+from opc.tests.worker_fixture import attempt_file, custom
 import json
 import subprocess
 import sys
@@ -89,7 +89,7 @@ def test_restart_discards_unverified_expert_and_keeps_logs_and_originals(project
     assert cli(project, 'status')['completed_rounds'] == 0
     assert cli(project, 'step')['next_action'] == 'executor'
     assert (step / 'original.txt').read_text() == 'raw observation'
-    assert (step / '.expert.log').exists()
+    assert attempt_file(step, 'expert', 'worker.log').exists()
     assert not (step / '.staging.expert').exists()
 
 
@@ -138,6 +138,13 @@ def test_executor_restart_finishes_prepared_result_without_rerunning_experiment(
     step = project / '.archa/topics/research/steps/step-01'
     assert 'Observed the current probe' in (step / 'result.md').read_text()
     assert json.loads((step / 'outcome.json').read_text()) == {'kind': 'diagnostic'}
+    receipt = json.loads(attempt_file(step, 'executor', 'receipt.json').read_text())
+    assert receipt['publication'] == {
+        'status': 'published',
+        'materials': ['.archa/topics/research/steps/step-01/result.md',
+                      '.archa/topics/research/steps/step-01/outcome.json'],
+    }
+    assert not (attempt_file(step, 'executor', 'receipt.json').parent / 'drafts').exists()
 
 
 @pytest.mark.parametrize('boundary', ['before-decision.json', 'after-decision.json', 'before-STATE.md',
@@ -186,6 +193,12 @@ state.write_text('Final evidence digested.')
     topic = project / '.archa/topics/research'
     assert 'Final evidence digested.' in (topic / 'STATE.md').read_text()
     assert json.loads((topic / 'steps/step-01/decision.json').read_text()) == {'status': expected}
+    receipt = json.loads(attempt_file(topic / 'steps/step-01', 'expert_finalize', 'receipt.json').read_text())
+    assert receipt['publication'] == {
+        'status': 'published',
+        'materials': ['.archa/topics/research/STATE.md',
+                      '.archa/topics/research/steps/step-01/decision.json'],
+    }
     assert not (topic / 'steps/step-02').exists()
 
 

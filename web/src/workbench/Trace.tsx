@@ -14,12 +14,14 @@ export function Trace({
   topic,
   step,
   role,
+  attempt,
   logPath,
   raw,
 }: {
   topic: string;
   step: number;
   role: Role;
+  attempt?: string;
   logPath?: string;
   raw: boolean;
 }) {
@@ -40,7 +42,14 @@ export function Trace({
       try {
         let more = true;
         while (active && more) {
-          const batch = await api.events(topic, step, role, seq, stream);
+          const batch = await api.events(
+            topic,
+            step,
+            role,
+            seq,
+            stream,
+            attempt,
+          );
           if (!active) return;
           if (batch.reset) {
             offset = 0;
@@ -65,7 +74,14 @@ export function Trace({
           }
           fileId = chunk.file_id;
           if (chunk.text || chunk.offset !== offset) {
-            const check = await api.events(topic, step, role, seq, stream);
+            const check = await api.events(
+              topic,
+              step,
+              role,
+              seq,
+              stream,
+              attempt,
+            );
             if (!active || check.reset) return;
             setLog((old) => (chunk.offset ? old + chunk.text : chunk.text));
             offset = chunk.next_offset;
@@ -83,7 +99,7 @@ export function Trace({
       active = false;
       cancel();
     };
-  }, [topic, step, role, raw, logPath]);
+  }, [topic, step, role, attempt, raw, logPath]);
   useEffect(() => {
     if (output.current && following.current)
       output.current.scrollTop = output.current.scrollHeight;

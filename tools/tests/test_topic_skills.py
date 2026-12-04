@@ -1,5 +1,5 @@
 """Installed skills use only the independently deployed topic runtime."""
-from opc.tests.worker_fixture import custom
+from opc.tests.worker_fixture import attempt_file, custom
 import json
 from pathlib import Path
 import subprocess
@@ -79,7 +79,7 @@ def test_installed_stop_resume_preserves_pending_probe_and_reports_offline(tmp_p
         running.communicate(timeout=5)
         topic = project / '.archa/topics/intervene'
         probe = topic / 'steps/step-01/probe.md'
-        assert 'visible progress' in probe.with_name('.executor.log').read_text()
+        assert 'visible progress' in attempt_file(probe.parent, 'executor', 'worker.log').read_text()
         original_probe = probe.read_bytes()
         roles['executor'] = custom()
         config.write_text(json.dumps(roles))

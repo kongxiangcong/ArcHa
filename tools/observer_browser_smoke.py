@@ -119,12 +119,20 @@ output.write_text('# ' + role + ' material\n\n[Original](../../../../../evidence
                 trace('Expert')
                 expect(page.get_by_label('调用事件')).to_contain_text('cancelled')
                 step = root / '.archa/topics/research/steps/step-01'
+                button('1 · 调用').click()
+                expect(page.get_by_label('调用事件')).to_contain_text('exit_code=9')
+                button('退出与发布回执').click()
+                expect(page.get_by_role('tabpanel', name='正文')).to_contain_text('exited with code 9')
+                tab('动作时间线').click()
+                button('2 · 调用').click()
+                expect(page.get_by_label('调用事件')).to_contain_text('cancelled')
+                finalize_attempt = sorted((step / '.attempts').glob('*-expert_finalize'))[-1]
                 def publish_trace(label, count):
-                    log = step / '.expert_finalize.log'
+                    log = finalize_attempt / 'worker.log'
                     temporary_log = step / '.trace-log.tmp'
                     temporary_log.write_text(label + ' raw log\n')
                     temporary_log.replace(log)
-                    events = step / '.expert_finalize.events.jsonl'
+                    events = finalize_attempt / 'worker.events.jsonl'
                     temporary_events = step / '.trace-events.tmp'
                     temporary_events.write_text(''.join(json.dumps(dict(seq=n, ts=label, kind='lifecycle', title='started' if n == 1 else label + str(n), status='running', detail=label)) + '\n' for n in range(1, count + 1)))
                     temporary_events.replace(events)
@@ -236,7 +244,7 @@ output.write_text('# ' + role + ' material\n\n[Original](../../../../../evidence
                 for _ in range(3):
                     assert page.request.get(origin + '/api/observer/v1/topics/research').ok
                 assert (staging / 'untouched').read_text() == 'Keep failed staging'
-                assert not (root / '.archa/topics/research/steps/step-01/.expert_finalize.prompt.md').exists()
+                assert (finalize_attempt / 'prompt.md').read_text().startswith('Role: expert_finalize')
                 page.get_by_role('button', name='复制路径').focus()
                 page.locator('#material-reader').evaluate('(el) => {el.scrollTop = 30; el.dataset.before = String(el.scrollTop)}')
                 expect(summary).to_contain_text('执行中断')
