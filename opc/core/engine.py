@@ -99,7 +99,7 @@ class TopicEngine:
         candidate = None
         if role == 'executor' and (w.path / '.git-worktrees').exists():
             if candidates.mode(directory / 'probe.md'):
-                candidate = candidates.Candidate(w, directory)
+                candidate = candidates.Candidate(w, directory, create=True)
                 candidate.prepare()
             elif (directory / 'candidate.json').exists():
                 raise ValueError('started candidate requires its original worktree probe')

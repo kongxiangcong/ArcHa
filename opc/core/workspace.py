@@ -2,9 +2,10 @@
 from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
+from urllib.parse import urlsplit
 
 from . import candidates
 from .attempts import Attempt, attempt_paths
@@ -220,6 +221,55 @@ class TopicWorkspace:
             if (following / 'probe.md').exists() and not (directory / 'decision.json').is_file():
                 raise ValueError(f'{directory}: missing decision.json; historical rounds cannot be continued')
 
+    def referenced_baseline(self, directory, *, include_initial=False):
+        """Read the baseline from completed reviews preceding this round."""
+        initial = None
+        for number in range(int(directory.name[5:]) - 1, 0, -1):
+            step = directory.with_name(f'step-{number:02d}')
+            decision = step / 'decision.json'
+            if not decision.is_file():
+                continue
+            verdict = json.loads(decision.read_text(encoding='utf-8')).get('verdict')
+            if not verdict:
+                continue
+            outcome = json.loads((step / 'outcome.json').read_text(encoding='utf-8'))
+            if verdict['decision'] == 'accept':
+                return outcome['candidate_ref']
+            if include_initial:
+                initial = outcome['baseline_ref']
+        return initial
+
+    def check_reference(self, reference, context):
+        if (not isinstance(reference, str) or not reference.strip()
+                or '\x00' in reference or reference.splitlines() != [reference]):
+            raise DeliveryError(f'{context}: expected a nonempty reference on one line')
+        path = Path(reference)
+        if path.is_absolute() or PureWindowsPath(reference).is_absolute():
+            return None
+        if re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', reference):
+            try:
+                uri = urlsplit(reference)
+            except ValueError as exc:
+                raise DeliveryError(f'{context}: invalid external reference {reference!r}') from exc
+            if (not (uri.netloc or uri.path) or any(char.isspace() for char in reference)
+                    or (reference[len(uri.scheme):].startswith('://') and not uri.netloc and uri.scheme != 'file')):
+                raise DeliveryError(f'{context}: invalid external reference {reference!r}')
+            return None
+        path = self.path / path
+        try:
+            resolved = path.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise ValueError(f'{context}: referenced artifact is missing: {path}') from exc
+        if not resolved.is_relative_to(self.path):
+            raise DeliveryError(f'{context}: reference must be relative to the topic or external: {reference!r}')
+        return resolved
+
+    def executor_baseline(self, directory):
+        reference = self.referenced_baseline(directory, include_initial=True)
+        if reference is not None:
+            self.check_reference(reference, f'{directory}: current baseline')
+        return reference
+
     def resume(self, add_rounds=None):
         """Update user authorization under the caller's execution lifecycle lock."""
         if add_rounds is not None and (type(add_rounds) is not int or add_rounds <= 0):
@@ -266,8 +316,8 @@ class TopicWorkspace:
                     raise DeliveryError(str(exc)) from exc
 
         review = review_round(directory, finalize=finalize, revise=revise)
-        needs_verdict = review is not None and (
-            json.loads((review / 'outcome.json').read_text(encoding='utf-8'))['kind'] == 'candidate')
+        outcome = json.loads((review / 'outcome.json').read_text(encoding='utf-8')) if review else None
+        needs_verdict = outcome is not None and outcome['kind'] == 'candidate'
         verdict = decision.get('verdict')
         if needs_verdict:
             if (not isinstance(verdict, dict) or verdict.get('decision') not in ('accept', 'reject')
@@ -277,6 +327,8 @@ class TopicWorkspace:
             raise DeliveryError(f'{decision_path}: unexpected verdict without a candidate to review')
         if 'policy_state' in decision and not isinstance(decision['policy_state'], dict):
             raise DeliveryError(f'{decision_path}: policy_state must be a JSON object')
+        if needs_verdict and verdict['decision'] == 'accept' and not (self.path / '.git-worktrees').exists():
+            self.check_reference(outcome['candidate_ref'], f'{review}: candidate_ref')
 
         if state != 'IN_PROGRESS':
             probe.unlink(missing_ok=True)
@@ -305,14 +357,46 @@ class TopicWorkspace:
         candidate_record = directory / 'candidate.json'
         has_candidate = candidate_record.exists() and not json.loads(candidate_record.read_text(encoding='utf-8')).get('resolved')
         if kind == 'diagnostic' and has_candidate:
-            raise DeliveryError(f'{outcome_path}: an unresolved Git candidate cannot be published as diagnostic')
-        if kind == 'candidate' and not has_candidate:
-            raise ValueError(f'{outcome_path}: candidate requires a retained Git worktree')
-        write_json(outcome_path, {'kind': kind})
+            raise ValueError(f'{outcome_path}: an unresolved Git candidate cannot be published as diagnostic')
+        published = {'kind': kind}
+        if kind == 'candidate':
+            if (self.path / '.git-worktrees').exists():
+                if not has_candidate:
+                    raise ValueError(f'{outcome_path}: candidate requires a retained Git worktree')
+            else:
+                baseline, reference = outcome.get('baseline_ref'), outcome.get('candidate_ref')
+                baseline_path = self.check_reference(baseline, f'{outcome_path}: baseline_ref')
+                reference_path = self.check_reference(reference, f'{outcome_path}: candidate_ref')
+                if baseline == reference or (baseline_path is not None and baseline_path == reference_path):
+                    raise ValueError(f'{outcome_path}: baseline_ref and candidate_ref must be distinct')
+                accepted = self.referenced_baseline(directory)
+                if accepted is not None and baseline != accepted:
+                    raise ValueError(f'{outcome_path}: baseline_ref {baseline!r} must match accepted baseline {accepted!r}')
+                published.update(baseline_ref=baseline, candidate_ref=reference)
+        write_json(outcome_path, published)
         stage.rename(directory / RESULT_COMMIT)
+
+    def check_prepared_references(self, commit):
+        """Reconfirm referenced artifacts after interruption, even after a file replacement."""
+        if commit.name == RESULT_COMMIT:
+            staged = commit / 'outcome.json'
+            path = staged if staged.exists() else commit.parent / staged.name
+            outcome = json.loads(path.read_text(encoding='utf-8'))
+            if outcome['kind'] == 'candidate':
+                for key in ('baseline_ref', 'candidate_ref'):
+                    self.check_reference(outcome[key], f'{path}: {key}')
+        else:
+            review = publication_review(commit)
+            staged = commit / 'decision.json'
+            path = staged if staged.exists() else review / staged.name
+            verdict = json.loads(path.read_text(encoding='utf-8')).get('verdict')
+            if verdict and verdict['decision'] == 'accept':
+                outcome = json.loads((review / 'outcome.json').read_text(encoding='utf-8'))
+                self.check_reference(outcome['candidate_ref'], f'{review}: candidate_ref')
 
     def recover(self, *, publish=True):
         """Under the writer lock, after owned processes have ended, finish publication."""
+        git_mode = (self.path / '.git-worktrees').exists()
         for directory in sorted((self.path / "steps").glob("step-*")):
             attempts = attempt_paths(directory)
             attempt = Attempt(attempts[-1]) if attempts else None
@@ -321,9 +405,15 @@ class TopicWorkspace:
             if publish:
                 try:
                     for name in (EXPERT_COMMIT, REVIEW_COMMIT):
-                        if (directory / name).exists():
-                            self.publish_expert(directory / name)
-                    if (directory / RESULT_COMMIT).exists():
+                        commit = directory / name
+                        if commit.exists():
+                            if name == REVIEW_COMMIT and not git_mode:
+                                self.check_prepared_references(commit)
+                            self.publish_expert(commit)
+                    commit = directory / RESULT_COMMIT
+                    if commit.exists():
+                        if not git_mode:
+                            self.check_prepared_references(commit)
                         self.publish_result(directory)
                 except (OSError, ValueError) as exc:
                     if publication == 'pending':
@@ -349,13 +439,16 @@ class TopicWorkspace:
 
     def publish_expert(self, commit):
         directory = commit.parent
-        decision = commit / 'decision.json'
-        if decision.exists():
+        if commit.name == REVIEW_COMMIT:
+            staged = commit / 'decision.json'
             target = publication_review(commit)
+            published = target / staged.name
+            decision = staged if staged.exists() else published
             verdict = json.loads(decision.read_text(encoding='utf-8')).get('verdict')
             if verdict and (self.path / '.git-worktrees').exists():
                 candidates.Candidate(self, target).apply(verdict['decision'])
-            os.replace(decision, target / decision.name)
+            if decision == staged:
+                os.replace(staged, published)
         for name, target in [('STATE.md', self.path / 'STATE.md'), ('probe.md', directory / 'probe.md')]:
             source = commit / name
             if source.exists():
@@ -366,7 +459,7 @@ class TopicWorkspace:
         commit = directory / RESULT_COMMIT
         outcome = commit / 'outcome.json'
         if outcome.exists():
-            if json.loads(outcome.read_text(encoding='utf-8'))['kind'] == 'candidate':
+            if (self.path / '.git-worktrees').exists() and json.loads(outcome.read_text(encoding='utf-8'))['kind'] == 'candidate':
                 candidates.Candidate(self, directory).snapshot()
             os.replace(outcome, directory / outcome.name)
         result = commit / 'result.md'
