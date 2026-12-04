@@ -41,6 +41,10 @@ export function Canvas({
   >({});
   const nodes: Node[] = [],
     edges: Edge[] = [];
+  const execution =
+    d.activity === "running" || d.activity === "stopping"
+      ? d.execution
+      : undefined;
   const current = d.execution?.round || d.current_round;
   const rounds = [...d.rounds];
   if (current && d.execution && !rounds.some((r) => r.number === current))
@@ -57,7 +61,7 @@ export function Canvas({
   let y = 0;
   function card(r: Round, executor: boolean) {
     const n = r.number,
-      active = d.execution?.round === n ? d.execution.role : undefined;
+      active = execution?.round === n ? execution.role : undefined;
     const revised =
       r.materials.some((m) => m.name === "feedback.md") &&
       r.logs.some((l) => l.role === "expert_revise");

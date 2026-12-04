@@ -1,4 +1,10 @@
-export type Activity = "idle" | "running" | "stopping" | "unknown";
+export type Activity =
+  | "idle"
+  | "running"
+  | "stopping"
+  | "other_topic"
+  | "stale"
+  | "unknown";
 export type Role = "expert" | "executor" | "expert_finalize" | "expert_revise";
 export type Excerpt = {
   title: string;
@@ -21,6 +27,8 @@ export type Topic = {
   current_round?: number;
   next_action?: string;
   activity?: Activity;
+  active_topic?: string | null;
+  execution_lock_held?: boolean | null;
   publishing?: boolean;
   debug_probes?: boolean;
   probe_breakpoint?: boolean;

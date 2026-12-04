@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 
-from .platform import execution_control
+from .platform import execution_control, observe_writer_lock
 
 
 def read_execution(workspace):
@@ -122,12 +122,28 @@ def end_previous(workspace, record, *, publish_outputs=True):
 
 def activity(workspace):
     record = read_execution(workspace)
-    if not record or record['topic'] != workspace.topic:
-        return {'activity': 'idle', 'execution': None}
-    state = 'running' if alive(record.get('controller')) else 'unknown'
-    if state == 'running' and (workspace.control / ('.stop-' + record['id'])).exists():
-        state = 'stopping'
-    return {'activity': state, 'execution': record}
+    own_record = record if record and record['topic'] == workspace.topic else None
+    controller = record.get('controller') if record else None
+    held, matches_lock = observe_writer_lock(workspace.control / '.run.lock',
+                                             controller['pid'] if controller else None)
+    observed = {'activity': 'unknown', 'execution': own_record,
+                'execution_lock_held': held, 'active_topic': None}
+    if held is False and record is None:
+        observed['activity'] = 'idle'
+    try:
+        if matches_lock and alive(controller):
+            observed['active_topic'] = record['topic']
+            if own_record is None:
+                observed['activity'] = 'other_topic'
+            elif (workspace.control / ('.stop-' + record['id'])).exists():
+                observed['activity'] = 'stopping'
+            else:
+                observed['activity'] = 'running'
+        elif held is False and controller and record.get('worker') is None and not alive(controller):
+            observed['activity'] = 'stale'
+    except PermissionError:
+        pass  # Process identity is unavailable to this observer.
+    return observed
 
 
 def check_stop(workspace):
@@ -183,7 +199,7 @@ def lifecycle(workspace, *, role=None):
 def stop(workspace, timeout=10, *, execution_id=None):
     record = read_execution(workspace)
     if not record or record['topic'] != workspace.topic or (execution_id and execution_id != record['id']):
-        return {**workspace.status(), **activity(workspace)}
+        return workspace.status()
     request = workspace.control / ('.stop-' + record['id'])
     request.touch(exist_ok=True)
     deadline = time.monotonic() + timeout
@@ -193,14 +209,14 @@ def stop(workspace, timeout=10, *, execution_id=None):
             current = read_execution(workspace)
             if current and current['id'] != record['id']:
                 confirmed = True
-                return {**workspace.status(), **activity(workspace)}
+                break
             try:
                 with workspace.writer():
                     current = read_execution(workspace)
                     if current and current['id'] == record['id']:
                         end_previous(workspace, current)
                     confirmed = True
-                    return {**workspace.status(), **activity(workspace)}
+                    break
             except ValueError as exc:
                 if 'lock is held' not in str(exc):
                     raise
@@ -210,3 +226,4 @@ def stop(workspace, timeout=10, *, execution_id=None):
     finally:
         if confirmed:
             request.unlink(missing_ok=True)
+    return workspace.status()
