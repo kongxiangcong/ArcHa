@@ -21,6 +21,9 @@ def main(argv=None):
             p.add_argument('--feedback', required=True)
         if command == 'resume':
             p.add_argument('--add-rounds', type=int)
+        if command == 'status':
+            p.add_argument('--after-seq', type=int, help='read publication notifications after this sequence')
+            p.add_argument('--timeout', type=float, help='maximum seconds to wait for publications (default: 0)')
         if command == 'init':
             p.add_argument('--git-worktrees', action='store_true',
                            help='isolate code-changing probes in detached Git worktrees')
@@ -52,6 +55,8 @@ def main(argv=None):
             result = TopicEngine(args.project, args.topic).revise(args.feedback)
         elif args.command == 'resume':
             result = TopicEngine(args.project, args.topic).resume(args.add_rounds, args.debug_probes)
+        elif args.after_seq is not None or args.timeout is not None:
+            result = workspace.wait_for_publications(args.after_seq or 0, args.timeout or 0)
         else:
             result = workspace.status()
         print(json.dumps(result, ensure_ascii=False, indent=2))
