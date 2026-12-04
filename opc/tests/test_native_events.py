@@ -175,9 +175,10 @@ def test_custom_native_looking_json_stays_raw(project):
     import sys
     cli(project, 'init', '--goal', 'Evidence')
     script = project / 'custom.py'
-    script.write_text('''import pathlib, sys
+    script.write_text('''import json, pathlib, sys
 state, output = map(pathlib.Path, sys.argv[1:])
-state.write_text(pathlib.Path('.archa/topics/research/STATE.md').read_text())
+state.write_text('Initial observations')
+state.with_name('decision.json').write_text(json.dumps({'status': 'IN_PROGRESS'}))
 output.write_text('A valid probe')
 print('{"type":"tool_call","callId":"fake","tool":"invented","input":{}}')
 ''')

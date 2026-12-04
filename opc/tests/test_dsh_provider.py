@@ -35,17 +35,19 @@ mode = os.environ.get('FAILURE', '')
 if mode == 'exit': sys.exit(7)
 if mode == 'missing': sys.exit(0)
 if mode == 'timeout': time.sleep(10)
-state = re.search(r'Write complete state to (.+)\\.', prompt)
+state = re.search(r'Write the cognitive body to (.+?)\\. ArcHa', prompt)
 if state:
     path = pathlib.Path(state[1])
-    text = pathlib.Path('.archa/topics/research/STATE.md').read_text()
-    if mode == 'invalid': text = '# Exploration State\\nSTATUS: NONSENSE\\nMAX_ROUNDS: 1\\n\\n'
+    text = pathlib.Path('.archa/topics/research/STATE.md').read_text().partition('\\n\\n')[2]
     path.write_text(text + '\\nAbsorbed prior evidence.\\n')
+    status = 'NONSENSE' if mode == 'invalid' else 'IN_PROGRESS'
+    path.with_name('decision.json').write_text(json.dumps({'status': status}))
     probe = re.search(r'write one probe to (.+)\\.', prompt)
     if probe: pathlib.Path(probe[1]).write_text('Focused probe ' + provider)
 else:
-    output = re.search(r'Write complete result to (.+)\\.', prompt)[1]
-    pathlib.Path(output).write_text('Observation from ' + provider)
+    output = pathlib.Path(re.search(r'Write the result to (.+?)\\. Write ', prompt)[1])
+    output.write_text('Observation from ' + provider)
+    output.with_name('outcome.json').write_text(json.dumps({'kind': 'diagnostic'}))
 '''
     for name in ('codex', 'dsh'):
         path = binary / name
@@ -84,7 +86,7 @@ def test_cross_provider_long_stdin_revise_finalize_and_switch(project, monkeypat
 
 
 @pytest.mark.parametrize(('failure', 'message'), [('exit', 'code 7'), ('missing', 'missing'),
-                                                  ('invalid', 'invalid STATUS'), ('timeout', 'timed out')])
+                                                  ('invalid', 'invalid status'), ('timeout', 'timed out')])
 def test_dsh_failures_preserve_state_and_recover(project, monkeypatch, failure, message):
     cli(project, 'init', '--goal', 'Evidence')
     topic = project / '.archa/topics/research'

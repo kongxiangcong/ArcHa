@@ -1,5 +1,5 @@
 """Single role dispatch with explicit prepared and published output boundaries."""
-import os
+from contextlib import contextmanager
 import re
 from . import candidates
 from .workspace import TopicWorkspace
@@ -65,9 +65,12 @@ class TopicEngine:
             self.step_locked()
         return self.workspace.status()
 
+    @contextmanager
     def lifecycle(self, role=None):
         from .topic_control import lifecycle
-        return lifecycle(self.workspace, role=role)
+        with lifecycle(self.workspace, role=role):
+            self.workspace.require_delivery_contract()
+            yield
 
     def step_locked(self, *, revise=False):
         """Dispatch once with the project lock held and recovery complete."""
@@ -84,15 +87,14 @@ class TopicEngine:
             raise ValueError('GOAL.md is empty; fill Objective, Environment entry and Completion criteria')
         directory = w.path / 'steps' / f'step-{status["current_round"]:02d}'
         directory.mkdir(exist_ok=True)
-        stage = directory / '.staging.expert'
-        if stage.exists() or (directory / '.staging.commit').exists():
-            raise ValueError('unfinished Expert output requires recovery before dispatch')
-        if role.startswith('expert'):
-            stage.mkdir()
+        expert = role.startswith('expert')
+        stage = directory / ('.staging.expert' if expert else '.staging.executor')
+        stage.mkdir()
+        if expert:
             state_file = stage / 'STATE.md'
             output_file = state_file if role == 'expert_finalize' else stage / 'probe.md'
         else:
-            state_file, output_file = w.path / 'STATE.md', directory / '.staging.result.md'
+            state_file, output_file = w.path / 'STATE.md', stage / 'result.md'
         candidate = None
         if role == 'executor' and (w.path / '.git-worktrees').exists():
             if candidates.mode(directory / 'probe.md'):
@@ -100,20 +102,13 @@ class TopicEngine:
                 candidate.prepare()
             elif (directory / 'candidate.json').exists():
                 raise ValueError('started candidate requires its original worktree probe')
-        prepared = directory / '.candidate.result.md'
-        if not candidate or not prepared.exists():
-            invoke(w, role, prompt(w, role, directory, state_file, output_file),
-                   state_file, output_file, directory / f'.{role}.log',
-                   workdir=candidate.tree if candidate else w.project)
-            if candidate:
-                os.replace(output_file, prepared)
-        if candidate:
-            candidate.snapshot()
-            output_file = prepared
-        if role.startswith('expert'):
-            w.commit_expert(directory, status['max_rounds'], finalize=role == 'expert_finalize', revise=revise)
+        invoke(w, role, prompt(w, role, directory, state_file, output_file),
+               state_file, output_file, directory / f'.{role}.log',
+               workdir=candidate.tree if candidate else w.project)
+        if expert:
+            commit = w.prepare_expert(directory, status['max_rounds'], finalize=role == 'expert_finalize', revise=revise)
+            w.publish_expert(commit)
         else:
-            if not output_file.read_text().strip():
-                raise ValueError('Executor result is empty')
-            os.replace(output_file, directory / 'result.md')
+            w.prepare_result(directory)
+            w.publish_result(directory)
         return w.status()

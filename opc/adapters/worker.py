@@ -50,9 +50,6 @@ def invoke(workspace, role, prompt, state_file, output_file, log_file, *, workdi
         finally:
             tail.finish()
             telemetry.finish(outcome, code, context)
-        required = state_file if role.startswith('expert') else output_file
-        if not required.is_file() or not required.read_text(encoding='utf-8').strip():
-            raise ValueError(role + ': missing or blank required output: ' + str(required))
     finally:
         if command is not None:
             for path in command.cleanup_paths:

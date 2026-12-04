@@ -27,16 +27,17 @@ import json, sys
 from pathlib import Path
 topic, state, output, cwd = map(Path, sys.argv[1:])
 assert cwd == Path.cwd()
-step = state.parent.parent if state.name == 'STATE.md' and state.parent.name == '.staging.expert' else output.parent
+step = output.parent.parent
 number = int(step.name[5:])
 prompt = sys.stdin.read()
 if prompt.startswith('Role: expert'):
-    state.write_text((topic / 'STATE.md').read_text())
-    if 'verdict.json' in prompt:
+    state.write_text((topic / 'STATE.md').read_text().partition('\\n\\n')[2])
+    decision = {'status': 'IN_PROGRESS'}
+    if 'Review the retained candidate' in prompt:
         with (topic / 'reviews').open('a') as f:
             f.write('review\\n')
-        verdict = json.loads((topic / 'choice').read_text())
-        (state.parent / 'verdict.json').write_text(json.dumps(verdict))
+        decision['verdict'] = json.loads((topic / 'choice').read_text())
+    (state.parent / 'decision.json').write_text(json.dumps(decision))
     if state != output:
         mode = 'read-only' if number == 3 else 'git-worktree'
         output.write_text('WORKSPACE: ' + mode + '\\nProbe')
@@ -48,6 +49,8 @@ else:
         source.write_text(str(number))
         (cwd / 'binary').write_bytes(bytes([0, number, 255]))
     output.write_text(original)
+    kind = 'diagnostic' if number == 3 else 'candidate'
+    (output.parent / 'outcome.json').write_text(json.dumps({'kind': kind}))
 """)
     worker = {'provider': 'custom', 'command': [sys.executable, str(script),
               '{topic_dir}', '{state_file}', '{output_file}', '{workdir}']}
@@ -87,7 +90,8 @@ def test_mixed_rounds_and_final_baseline(project):
     assert cli(project, 'step')['status'] == 'BUDGET_EXHAUSTED'
     accepted, rejected, final = [record(steps[n]) for n in (0, 1, 3)]
     assert accepted['commit'] == rejected['base'] == final['base']
-    assert rejected['decision'] == 'reject' and rejected['resolved']
+    assert json.loads((steps[1] / 'decision.json').read_text())['verdict']['decision'] == 'reject'
+    assert rejected['resolved'] and 'decision' not in rejected and 'reason' not in rejected
     assert final['commit'] == git(project, 'rev-parse', ref)
     assert git(project, 'rev-parse', 'HEAD') == initial
     assert (project / 'source').read_text() == 'user edits'
@@ -111,9 +115,9 @@ def test_cleanup_failure_resumes_same_final_decision(project, decision):
     choose(topic, decision)
     git(project, 'worktree', 'lock', '--reason', 'keep for inspection', str(wt))
     assert 'locked' in cli(project, 'step', ok=False)
-    assert wt.exists() and record(step)['decision'] == decision
+    assert wt.exists() and not (step / 'decision.json').exists()
     status = cli(project, 'status')
-    assert status['publishing'] and status['next_action'] == 'apply_verdict'
+    assert status['publishing'] and status['next_action'] == 'publishing'
     assert status['current_round'] == 1 and 'locked' in status['error']
     reviews = (topic / 'reviews').read_text()
     choose(topic, 'invalid')
@@ -122,6 +126,7 @@ def test_cleanup_failure_resumes_same_final_decision(project, decision):
     assert cli(project, 'status')['status'] == 'BUDGET_EXHAUSTED'
     assert (topic / 'reviews').read_text() == reviews
     assert not wt.exists() and record(step)['resolved']
+    assert json.loads((step / 'decision.json').read_text())['verdict']['decision'] == decision
 
 
 @pytest.mark.parametrize('boundary', ['after-update-ref', 'after-remove'])
@@ -149,12 +154,13 @@ TopicEngine(sys.argv[2], 'research').step()
                              str(project), boundary])
     assert result.returncode == 73
     receipt = record(step)
-    assert receipt['reason'] == 'measured effect' and 'resolved' not in receipt
+    assert not (step / 'decision.json').exists() and 'resolved' not in receipt
     assert not (step.parent / 'step-02/probe.md').exists()
     choose(topic, 'invalid')
     cli(project, 'step')  # finish original publication and execute the second probe
     assert (topic / 'reviews').read_text() == 'review\n'
     assert record(step)['resolved']
+    assert json.loads((step / 'decision.json').read_text())['verdict']['reason'] == 'measured effect'
     assert (step.parent / 'step-02/result.md').read_text() == '1'
 
 
