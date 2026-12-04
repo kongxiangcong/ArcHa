@@ -58,6 +58,10 @@ def create_app(root: Path | str, demo=False, *, control=False, topics=None):
     def topic_detail(topic: str):
         return adapter.detail(topic)
 
+    @app.get(prefix + '/topics/{topic}/publications')
+    def publications(topic: str, after_seq: int = Query(0, ge=0), timeout: float = Query(0, ge=0, allow_inf_nan=False)):
+        return adapter.workspace(topic).wait_for_publications(after_seq, timeout)
+
     @app.get(prefix + '/materials')
     def material(path: str, offset: int = Query(0, ge=0), limit: int = Query(262144, ge=1, le=1048576)):
         return adapter.content(path, offset, limit)
