@@ -26,7 +26,11 @@ print('Worker live output',flush=True)
 while not (root/'release').exists(): time.sleep(.05)
 if (root/'fail').exists(): sys.exit(9)
 if state.parent.name == '.staging.expert':
-    state.write_text((root / '.archa/topics/research/STATE.md').read_text() + '\\nEvidence reviewed.\\n')
+    state.write_text('Evidence reviewed.\\n')
+    status = 'BUDGET_EXHAUSTED' if state == output else 'IN_PROGRESS'
+    (state.parent / 'decision.json').write_text('{"status":"' + status + '"}')
+else:
+    (output.parent / 'outcome.json').write_text('{"kind":"diagnostic"}')
 if state != output: output.write_text('Original evidence')
 ''')
         config = {role: {'provider': 'custom', 'command': [sys.executable, str(worker), '{state_file}', '{output_file}', str(root)], 'timeout_seconds': 30} for role in ('expert', 'executor')}
