@@ -255,11 +255,12 @@ class TopicWorkspace:
                 raise DeliveryError(f'{context}: invalid external reference {reference!r}')
             return None
         path = self.path / path
-        resolved = path.resolve()
+        try:
+            resolved = path.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise ValueError(f'{context}: referenced artifact is missing: {path}') from exc
         if not resolved.is_relative_to(self.path):
             raise DeliveryError(f'{context}: reference must be relative to the topic or external: {reference!r}')
-        if not path.exists():
-            raise ValueError(f'{context}: referenced artifact is missing: {path}')
         return resolved
 
     def executor_baseline(self, directory):
