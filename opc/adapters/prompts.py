@@ -34,7 +34,8 @@ def prompt(workspace, role, directory, state_file, output_file):
                           revise=role == 'expert_revise') if expert else None
     retention = ("Follow the goal's candidate retention rules. By default, keep effective changes "
                  "and revert only your own ineffective changes.")
-    if (topic / '.git-worktrees').exists():
+    git_mode = (topic / '.git-worktrees').exists()
+    if git_mode:
         if expert:
             if role != 'expert_finalize':
                 parts.append('Start each new or revised probe with exactly WORKSPACE: git-worktree '
@@ -53,14 +54,34 @@ def prompt(workspace, role, directory, state_file, output_file):
                 'including new files. Explicitly stage any required ignored source.')
         else:
             parts.append('Read-only probe: leave project source intact.')
+    elif expert and review:
+        outcome = json.loads((review / 'outcome.json').read_text(encoding='utf-8'))
+        if outcome['kind'] == 'candidate':
+            parts.append(f'Review the experiment against baseline {outcome["baseline_ref"]} and tested '
+                         f'candidate {outcome["candidate_ref"]}. Resolve local references relative to {topic}. '
+                         'In decision.json include a verdict object with decision ("accept" or "reject") '
+                         'and a nonempty reason.')
+    elif not expert:
+        baseline = workspace.executor_baseline(directory)
+        if baseline is None:
+            parts.append("Use the initial baseline specified in the topic's goal and environment entry.")
+        else:
+            parts.append(f'Current baseline: {baseline}')
     if expert:
         parts.append(f'Write the cognitive body to {state_file}. ArcHa writes the heading, STATUS and MAX_ROUNDS. '
                      f'Write {state_file.parent / "decision.json"} as a JSON object with status. '
                      'Include verdict only when reviewing a candidate. Include policy_state only when the goal calls for a policy snapshot.')
     else:
-        kind = 'candidate' if (directory / 'candidate.json').exists() else 'diagnostic'
-        parts.append(f'Write the result to {output_file}. Write {output_file.parent / "outcome.json"} '
-                     f'as a JSON object with kind "{kind}". Keep supporting evidence in {directory}.')
+        delivery = f'Write the result to {output_file}. Write {output_file.parent / "outcome.json"} as a JSON object'
+        if git_mode:
+            kind = 'candidate' if (directory / 'candidate.json').exists() else 'diagnostic'
+            parts.append(f'{delivery} with kind "{kind}". Keep supporting evidence in {directory}.')
+        else:
+            parts.append(f'{delivery} with kind "diagnostic" or "candidate". A candidate requires '
+                         'distinct baseline_ref and candidate_ref for the preserved baseline and isolated '
+                         f'tested artifact. Resolve local references relative to {topic}. If an in-place '
+                         'change cannot preserve both, report the limitation as a diagnostic result. '
+                         f'Keep supporting evidence in {directory}.')
     parts.extend([
         _section('role_instructions', EXPERT if expert else EXECUTOR.format(retention=retention)),
         _section('goal', (topic / 'GOAL.md').read_text()),
