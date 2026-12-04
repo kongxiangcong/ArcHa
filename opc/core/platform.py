@@ -55,27 +55,29 @@ def observe_writer_lock(path: Path, controller_pid: int | None) -> tuple[bool | 
     except PermissionError:
         return None, False
     try:
+        if sys.platform.startswith('linux'):
+            stat = os.fstat(fd)
+            device = os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino
+            held = False
+            try:
+                with Path('/proc/locks').open() as locks:
+                    for line in locks:
+                        fields = line.split()
+                        if fields[1:3] != ['FLOCK', 'ADVISORY']:
+                            continue
+                        major, minor, inode = fields[5].split(':')
+                        if (int(major, 16), int(minor, 16), int(inode)) == device:
+                            held = True
+                            if fields[3:5] == ['WRITE', str(controller_pid)]:
+                                return True, True
+            except OSError:
+                return None, False
+            return held, False
         try:
             lock_writer(fd)
         except BlockingIOError:
-            if controller_pid is None:
-                return True, False
-            if not sys.platform.startswith("linux"):
-                # Windows relies on the execution record and the process birth identity.
-                return True, True
-            stat = os.fstat(fd)
-            device = os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino
-            try:
-                with Path("/proc/locks").open() as locks:
-                    for line in locks:
-                        fields = line.split()
-                        if fields[1:5] == ["FLOCK", "ADVISORY", "WRITE", str(controller_pid)]:
-                            major, minor, inode = fields[5].split(":")
-                            if (int(major, 16), int(minor, 16), int(inode)) == device:
-                                return True, True
-            except (FileNotFoundError, PermissionError):
-                pass  # A lock may be visible even when its holder is outside this PID namespace.
-            return True, False
+            # Windows relies on the execution record and the process birth identity.
+            return True, controller_pid is not None
         unlock_writer(fd)
         return False, False
     finally:

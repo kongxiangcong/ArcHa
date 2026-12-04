@@ -36,6 +36,24 @@ def wait_running(project):
     raise AssertionError('worker did not start')
 
 
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux kernel lock observation')
+def test_status_does_not_take_the_writer_lock(project):
+    cli(project, 'init', '--goal', 'Check evidence')
+    code = '''
+import fcntl, sys
+sys.path.insert(0, sys.argv[1])
+from opc.cli import main
+def refuse(*args):
+    raise AssertionError('observer attempted to take the writer lock')
+fcntl.flock = refuse
+raise SystemExit(main(['status', '-p', sys.argv[2], '--topic', 'research']))
+'''
+    status = subprocess.run([sys.executable, '-c', code, str(project / '.archa/runtime'), str(project)],
+                            capture_output=True, text=True)
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)['activity'] == 'idle'
+
+
 def test_stop_waits_then_edit_pending_probe_and_retry(project):
     long_executor(project)
     process = start(project, command='run')

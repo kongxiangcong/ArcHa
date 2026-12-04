@@ -96,6 +96,22 @@ def extract_handoff(text):
         return heading[1] + body
 
 
+def committed_document(path, checked, *, handoff=False):
+    if checked is not None:
+        stat = path.stat()
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        previous = checked.get(path)
+        if previous is not None and previous[0] == stamp and (previous[1] or not handoff):
+            return previous[2]
+    text = path.read_text(encoding='utf-8')
+    if not text.strip():
+        raise ValueError('empty committed document: ' + str(path))
+    section = extract_handoff(text) if handoff else None
+    if checked is not None:
+        checked[path] = (stamp, handoff, section)
+    return section
+
+
 def parse_state(text):
     lines = text.splitlines()
     if not lines or lines[0] != '# Exploration State':
@@ -188,7 +204,13 @@ class TopicWorkspace:
         return parse_state((self.path / 'STATE.md').read_text(encoding='utf-8'))
 
     def rounds(self):
+        rounds = self._rounds(self.prepared_publication())
+        self._round_documents(rounds)
+        return rounds
+
+    def _rounds(self, prepared):
         committed = []
+        hidden_result = prepared.parent if prepared is not None and prepared.name == RESULT_COMMIT else None
         for directory in sorted((self.path / 'steps').iterdir()):
             if not directory.is_dir() or not directory.name.startswith('step-'):
                 raise ValueError('invalid round directory: ' + directory.name)
@@ -196,35 +218,47 @@ class TopicWorkspace:
             if not suffix.isdigit() or int(suffix) <= 0 or suffix != f'{int(suffix):02d}':
                 raise ValueError('noncanonical round: ' + directory.name)
             probe, result = directory / 'probe.md', directory / 'result.md'
-            if result.exists() and not probe.exists():
+            has_result, has_probe = result.exists(), probe.exists()
+            if has_result and not has_probe:
                 raise ValueError('result without probe: ' + directory.name)
-            if probe.exists():
-                for file in (probe, result):
-                    if file.exists() and not file.read_text(encoding='utf-8').strip():
-                        raise ValueError('empty committed document: ' + str(file))
-                committed.append((int(suffix), result.exists() and not (directory / RESULT_COMMIT).exists()))
+            if has_probe:
+                committed.append((int(suffix), has_result and directory != hidden_result))
         committed.sort()
         for index, (number, complete) in enumerate(committed, 1):
             if number != index or (index < len(committed) and not complete):
                 raise ValueError('rounds must be contiguous with at most one pending probe')
         return committed
 
+    def _round_documents(self, rounds, checked=None):
+        latest_result = next((number for number, complete in reversed(rounds) if complete), None)
+        handoff = None
+        for number, complete in rounds:
+            directory = self.path / 'steps' / f'step-{number:02d}'
+            committed_document(directory / 'probe.md', checked)
+            if complete:
+                latest = number == latest_result
+                section = committed_document(directory / 'result.md', checked, handoff=latest)
+                if latest:
+                    handoff = section
+        return handoff
+
     def status(self):
         status, _ = self._observation()
         return status
 
-    def _observation(self):
+    def _observation(self, checked=None):
         while True:
             prepared = self.prepared_publication()
             state, budget = self.state()
-            rounds = self.rounds()
+            rounds = self._rounds(prepared)
+            handoff = self._round_documents(rounds, checked)
             published = list(self.published_rounds(rounds, prepared))
-            status = self._status(state, budget, rounds, prepared, published)
+            status = self._status(state, budget, rounds, prepared, published, handoff)
             # A commit marker fences reads of its official paths until publication completes.
             if prepared == self.prepared_publication():
                 return status, published
 
-    def _status(self, state, budget, rounds, prepared, published):
+    def _status(self, state, budget, rounds, prepared, published, handoff):
         completed = sum(complete for _, complete in rounds)
         if completed > budget or (rounds and not rounds[-1][1] and len(rounds) > budget):
             raise ValueError('MAX_ROUNDS does not cover committed rounds and pending probe')
@@ -248,7 +282,7 @@ class TopicWorkspace:
                     probe_breakpoint=debug and action == 'executor' and runtime['activity'] == 'idle' and not error,
                     topic=self.topic, status=state, max_rounds=budget, error=error,
                     completed_rounds=completed, next_action=action,
-                    current_round=current, publishing=prepared is not None,
+                    current_round=current, publishing=prepared is not None, handoff=handoff,
                     **self._progress(published, prepared, state, len(rounds)))
 
     def prepared_publication(self):
@@ -272,7 +306,7 @@ class TopicWorkspace:
     def _progress(self, published, prepared, state, round_count):
         reviewed = 0
         known = True
-        baseline = handoff = verdict = policy_state = None
+        baseline = verdict = policy_state = None
         pending = False
         review_pending = publication_review(prepared)
         for number, directory, outcome, decision in published:
@@ -296,14 +330,11 @@ class TopicWorkspace:
                     else:
                         candidate = json.loads((directory / 'candidate.json').read_text(encoding='utf-8'))
                         baseline = candidate['commit' if accepted else 'base']
-        if published:
-            directory = published[-1][1]
-            handoff = extract_handoff((directory / 'result.md').read_text(encoding='utf-8'))
         if baseline is None and known and (self.path / '.git-worktrees').is_file():
             config = json.loads((self.path / '.git-worktrees').read_text(encoding='utf-8'))
             baseline = config.get('base') or self.git_baseline()
         return dict(reviewed_rounds=reviewed if known else None, pending_verdict=pending,
-                    baseline_ref=baseline, handoff=handoff, verdict=verdict,
+                    baseline_ref=baseline, verdict=verdict,
                     **({'policy_state': policy_state} if policy_state is not None else {}))
 
     def git_baseline(self, expected=None):
@@ -317,8 +348,9 @@ class TopicWorkspace:
         if timeout < 0 or not math.isfinite(timeout):
             raise ValueError('timeout must be finite and nonnegative')
         deadline = time.monotonic() + timeout
+        checked = {}
         while True:
-            status, published = self._observation()
+            status, published = self._observation(checked)
             latest_seq, notifications = self._publication_notifications(published, after_seq)
             ready = status['error'] is not None or (
                 not status['publishing'] and (latest_seq > after_seq or status['status'] != 'IN_PROGRESS'))

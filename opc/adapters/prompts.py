@@ -42,7 +42,7 @@ def prompt(workspace, role, directory, state_file, output_file, *, status, revie
         else:
             if candidate is not None:
                 retention = ('Edit only the current detached worktree. Leave the tested source intact for Expert review. '
-                             f'Keep evidence outside the worktree in {directory}. ArcHa snapshots Git-trackable files, '
+                             'ArcHa snapshots Git-trackable files, '
                              'including new files. Explicitly stage any required ignored source.')
             else:
                 parts.append('Read-only probe: inspect baseline source at this commit and leave project source intact.')
