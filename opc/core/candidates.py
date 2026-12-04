@@ -41,16 +41,16 @@ def mode(probe):
 
 
 class Candidate:
-    def __init__(self, w, directory):
+    def __init__(self, w, directory, *, create=False):
         self.project = w.project
         self.directory = directory
         self.record = directory / 'candidate.json'
         self.ref = json.loads((w.path / '.git-worktrees').read_text())['ref']
-        if self.record.exists():
-            self.data = json.loads(self.record.read_text())
-        else:
+        if create and not self.record.exists():
             self.data = dict(id=uuid.uuid4().hex, base=git(w.project, 'rev-parse', self.ref))
             save(self.record, self.data)
+        else:
+            self.data = json.loads(self.record.read_text())
         self.tree = w.control / 'worktrees' / self.data['id']
         if self.tree.resolve() != self.tree or self.tree.parent != w.control / 'worktrees':
             raise ValueError(f'invalid candidate path: {self.tree}')
@@ -105,16 +105,23 @@ class Candidate:
                 '--src-prefix=a/', '--dst-prefix=b/', self.data['base'], self.data['commit'], '--', stdout=patch)
 
     def apply(self, decision):
-        if self.data.get('resolved'):
-            return
         base, commit = self.data['base'], self.data['commit']
+        resolved = self.data.get('resolved')
+        expected = commit if decision == 'accept' else base
+        allowed = (base, commit) if decision == 'accept' and not resolved else (expected,)
+        current = git(self.project, 'rev-parse', '--verify', self.ref)
+        if current not in allowed:
+            raise ValueError(f'{self.directory}: private Git baseline {self.ref} is {current}; '
+                             f'expected {" or ".join(allowed)}')
+        if resolved:
+            return
         registered = self.tree.exists() or self.admin.exists()
         if registered:
             self.verify()
             if self.tree.exists() and git(self.tree, 'rev-parse', 'HEAD') != commit:
                 raise ValueError(f'candidate HEAD changed after snapshot: {self.tree}')
-        if decision == 'accept' and git(self.project, 'rev-parse', self.ref) != commit:
-            git(self.project, 'update-ref', '--no-deref', self.ref, commit, base)
+        if current != expected:
+            git(self.project, 'update-ref', '--no-deref', self.ref, expected, base)
         if registered:
             git(self.project, 'worktree', 'remove', str(self.tree))
         self.data['resolved'] = True
