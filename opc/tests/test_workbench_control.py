@@ -161,12 +161,13 @@ def test_http_revise_worker_and_failure_keep_current_probe(tmp_path):
         assert client.post(PREFIX + '/resume', json={'debug_probes': True}).status_code == 202
         initial = wait_idle(client)
         worker = tmp_path / 'revise.py'
-        worker.write_text("""import pathlib, sys
+        worker.write_text("""import json, pathlib, sys
 state, probe, topic = map(pathlib.Path, sys.argv[1:])
 text = sys.stdin.read()
 assert '<current_probe>' in text and 'Check evidence' in text
 assert '<user_direction>' in text and 'Measure baseline' in text
-state.write_text((topic / 'STATE.md').read_text())
+state.write_text('Retain the baseline observations.')
+state.with_name('decision.json').write_text(json.dumps({'status': 'IN_PROGRESS'}))
 probe.write_text('Revised measurement design')
 print('Revision diagnostic', flush=True)
 """)

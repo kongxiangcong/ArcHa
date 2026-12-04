@@ -2,6 +2,7 @@
 import json
 
 from ..core import candidates
+from ..core.workspace import review_round
 
 
 EXPERT = """- Keep STATE current: baseline, facts and evidence paths, explanations, hypotheses, closed branches and open questions. Absorb each result once. Leave goal rules in GOAL and past operations in their round.
@@ -29,7 +30,8 @@ def prompt(workspace, role, directory, state_file, output_file):
     runbook = topic / 'RUNBOOK.md'
     if runbook.is_file():
         parts.append(f'Reference runbook (read only as needed): {runbook}')
-    review = None
+    review = review_round(directory, finalize=role == 'expert_finalize',
+                          revise=role == 'expert_revise') if expert else None
     retention = ("Follow the goal's candidate retention rules. By default, keep effective changes "
                  "and revert only your own ineffective changes.")
     if (topic / '.git-worktrees').exists():
@@ -37,15 +39,13 @@ def prompt(workspace, role, directory, state_file, output_file):
             if role != 'expert_finalize':
                 parts.append('Start each new or revised probe with exactly WORKSPACE: git-worktree '
                              'for source edits or WORKSPACE: read-only for investigation.')
-            review = candidates.pending_review(directory, finalize=role == 'expert_finalize',
-                                                revise=role == 'expert_revise')
-            if review:
+            if review and (review / 'candidate.json').exists():
                 record = json.loads((review / 'candidate.json').read_text())
                 tree = workspace.control / 'worktrees' / record['id']
                 parts.append(f'Review the retained candidate at {tree} (read only), commit {record["commit"]}, '
                              f'base {record["base"]}, patch {review / "candidate.patch"} and result. '
-                             f'In addition to normal outputs write {state_file.parent / "verdict.json"} '
-                             'as JSON with decision ("accept" or "reject") and a nonempty reason.')
+                             'In decision.json include a verdict object with decision ("accept" or "reject") '
+                             'and a nonempty reason.')
         elif candidates.mode(directory / 'probe.md'):
             retention = (
                 'Edit only the current detached worktree. Leave the tested source intact for Expert review. '
@@ -53,8 +53,15 @@ def prompt(workspace, role, directory, state_file, output_file):
                 'including new files. Explicitly stage any required ignored source.')
         else:
             parts.append('Read-only probe: leave project source intact.')
+    if expert:
+        parts.append(f'Write the cognitive body to {state_file}. ArcHa writes the heading, STATUS and MAX_ROUNDS. '
+                     f'Write {state_file.parent / "decision.json"} as a JSON object with status. '
+                     'Include verdict only when reviewing a candidate. Include policy_state only when the goal calls for a policy snapshot.')
+    else:
+        kind = 'candidate' if (directory / 'candidate.json').exists() else 'diagnostic'
+        parts.append(f'Write the result to {output_file}. Write {output_file.parent / "outcome.json"} '
+                     f'as a JSON object with kind "{kind}". Keep supporting evidence in {directory}.')
     parts.extend([
-        f'Write complete {"state" if expert else "result"} to {state_file if expert else output_file}.',
         _section('role_instructions', EXPERT if expert else EXECUTOR.format(retention=retention)),
         _section('goal', (topic / 'GOAL.md').read_text()),
         _section('state', (topic / 'STATE.md').read_text()),
@@ -63,24 +70,21 @@ def prompt(workspace, role, directory, state_file, output_file):
         parts.append(_section('probe', (directory / 'probe.md').read_text()))
     else:
         if role == 'expert_finalize':
-            directive = ('Digest the final result. Write state only: COMPLETED if the goal is met, '
-                         'otherwise BUDGET_EXHAUSTED with remaining gaps.')
-            previous = directory
+            directive = ('Digest the final result and record the reasoning in the cognitive body. '
+                         'Set status to COMPLETED if the goal is met or BUDGET_EXHAUSTED with remaining gaps. '
+                         'Finalization needs no new probe.')
         else:
-            previous = directory.with_name(f'step-{int(directory.name[5:]) - 1:02d}')
             if role == 'expert_revise':
                 directive = ('Revise the pending probe using the user direction. Do not execute it. '
                              f'Keep IN_PROGRESS and write one probe to {output_file}.')
             else:
-                directive = ('For COMPLETED or BLOCKED write state only. '
-                             f'If continuing, mark IN_PROGRESS and write one probe to {output_file}.')
-        if review:
-            directive = directive.replace('state only', 'state and verdict')
+                directive = ('For COMPLETED or BLOCKED the cognitive body and decision are sufficient. '
+                             f'If continuing, set status to IN_PROGRESS and write one probe to {output_file}.')
         parts.append(_section('turn_directive', directive))
         if role == 'expert_revise':
             parts.append(_section('current_probe', (directory / 'probe.md').read_text()))
             parts.append(_section('user_direction', (directory / 'feedback.md').read_text()))
-        if previous.is_dir():
+        if review:
             for kind in ('probe', 'result'):
-                parts.append(_section(f'previous_{kind}', (previous / f'{kind}.md').read_text()))
+                parts.append(_section(f'previous_{kind}', (review / f'{kind}.md').read_text()))
     return '\n'.join(parts) + '\n'

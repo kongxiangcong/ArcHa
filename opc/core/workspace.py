@@ -11,6 +11,55 @@ from .platform import lock_writer, unlock_writer
 from ..scaffold.templates import STATE, goal_template
 
 STATUSES = {'IN_PROGRESS', 'COMPLETED', 'BLOCKED', 'BUDGET_EXHAUSTED'}
+EXPERT_COMMIT = '.staging.commit'
+REVIEW_COMMIT = '.staging.review.commit'
+RESULT_COMMIT = '.staging.result.commit'
+
+
+class DeliveryError(ValueError):
+    """A repairable problem in a draft's delivery format."""
+
+
+def draft_text(path):
+    try:
+        text = path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        text = ''
+    except UnicodeDecodeError as exc:
+        raise DeliveryError(f'{path}: expected UTF-8 text') from exc
+    if not text.strip():
+        raise DeliveryError(f'missing or blank required output: {path}')
+    return text
+
+
+def draft_json(path):
+    try:
+        data = json.loads(draft_text(path))
+    except json.JSONDecodeError as exc:
+        raise DeliveryError(f'{path}: {exc}') from exc
+    if not isinstance(data, dict):
+        raise DeliveryError(f'{path}: expected a JSON object')
+    return data
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+
+def previous_round(directory):
+    return directory.with_name(f'step-{int(directory.name[5:]) - 1:02d}')
+
+
+def review_round(directory, *, finalize=False, revise=False):
+    target = directory if finalize else previous_round(directory)
+    if not revise and (target / 'result.md').exists() and not (target / 'decision.json').exists():
+        return target
+
+
+def publication_review(marker):
+    if marker is not None and marker.name == REVIEW_COMMIT:
+        directory = marker.parent
+        return directory if (directory / 'result.md').exists() else previous_round(directory)
 
 
 def parse_state(text):
@@ -44,7 +93,11 @@ def replace_state_header(text, state, budget):
     """Replace validated metadata while retaining the cognitive body verbatim."""
     lines = text.splitlines(keepends=True)
     end = next((i for i, line in enumerate(lines[1:], 1) if not line.strip()), len(lines))
-    return f'# Exploration State\nSTATUS: {state}\nMAX_ROUNDS: {budget}\n' + ''.join(lines[end:])
+    return state_header(state, budget) + ''.join(lines[end:])
+
+
+def state_header(state, budget):
+    return f'# Exploration State\nSTATUS: {state}\nMAX_ROUNDS: {budget}\n'
 
 
 class TopicWorkspace:
@@ -115,7 +168,7 @@ class TopicWorkspace:
                 for file in (probe, result):
                     if file.exists() and not file.read_text(encoding='utf-8').strip():
                         raise ValueError('empty committed document: ' + str(file))
-                committed.append((int(suffix), result.exists()))
+                committed.append((int(suffix), result.exists() and not (directory / RESULT_COMMIT).exists()))
         committed.sort()
         for index, (number, complete) in enumerate(committed, 1):
             if number != index or (index < len(committed) and not complete):
@@ -125,6 +178,7 @@ class TopicWorkspace:
     def status(self):
         state, budget = self.state()
         rounds = self.rounds()
+        prepared = self.prepared_publication()
         completed = sum(complete for _, complete in rounds)
         if completed > budget or (rounds and not rounds[-1][1] and len(rounds) > budget):
             raise ValueError('MAX_ROUNDS does not cover committed rounds and pending probe')
@@ -139,16 +193,31 @@ class TopicWorkspace:
             error = None
         runtime = activity(self)
         debug = (self.path / '.debug-probes').exists()
-        commits = list((self.path / 'steps').glob('step-*/.staging.commit'))
-        if any((commit / 'verdict.json').exists() for commit in commits):
-            action = 'apply_verdict'
+        current = (len(rounds) if action in {'executor', 'expert_finalize'} or state != 'IN_PROGRESS'
+                   else completed + 1)
+        if prepared:
+            state, action = 'IN_PROGRESS', 'publishing'
+            current = int(prepared.parent.name[5:])
         return dict(**runtime, debug_probes=debug,
                     probe_breakpoint=debug and action == 'executor' and runtime['activity'] == 'idle' and not error,
                     topic=self.topic, status=state, max_rounds=budget, error=error,
                     completed_rounds=completed, next_action=action,
-                    current_round=(len(rounds) if action in {'executor', 'expert_finalize', 'apply_verdict'} or state != 'IN_PROGRESS'
-                                   else completed + 1),
-                    publishing=bool(commits))
+                    current_round=current, publishing=prepared is not None)
+
+    def prepared_publication(self):
+        """The writer can have at most one prepared publication per topic."""
+        return next((path for path in (self.path / 'steps').glob('step-*/.staging*.commit')
+                     if path.name in (EXPERT_COMMIT, REVIEW_COMMIT, RESULT_COMMIT)), None)
+
+    def require_delivery_contract(self):
+        for result in (self.path / 'steps').glob('step-*/result.md'):
+            directory = result.parent
+            if not (directory / 'outcome.json').is_file():
+                raise ValueError(f'{directory}: missing outcome.json; historical rounds cannot be continued')
+            number = int(directory.name[5:])
+            following = directory.with_name(f'step-{number + 1:02d}')
+            if (following / 'probe.md').exists() and not (directory / 'decision.json').is_file():
+                raise ValueError(f'{directory}: missing decision.json; historical rounds cannot be continued')
 
     def resume(self, add_rounds=None):
         """Update user authorization under the caller's execution lifecycle lock."""
@@ -171,63 +240,121 @@ class TopicWorkspace:
                              encoding='utf-8')
         os.replace(temporary, path)
 
-    def commit_expert(self, directory, max_rounds, *, finalize=False, revise=False):
+    def prepare_expert(self, directory, max_rounds, *, finalize=False, revise=False):
         """Validate the complete draft before entering recoverable publication."""
         stage = directory / '.staging.expert'
-        text = (stage / 'STATE.md').read_text(encoding='utf-8')
-        state, budget = parse_state(text)
+        text = draft_text(stage / 'STATE.md')
+        decision_path = stage / 'decision.json'
+        decision = draft_json(decision_path)
+        state = decision.get('status')
+        if not isinstance(state, str) or state not in STATUSES:
+            raise DeliveryError(f'{decision_path}: invalid status')
         if revise and state != 'IN_PROGRESS':
-            raise ValueError('Revised probe must retain IN_PROGRESS status')
-        if not finalize and state not in {'IN_PROGRESS', 'COMPLETED', 'BLOCKED'}:
-            raise ValueError('Expert returned invalid normal-turn STATUS')
-        if budget != max_rounds:
-            raise ValueError('Expert cannot change MAX_ROUNDS')
+            raise DeliveryError('Revised probe must retain IN_PROGRESS status')
+        if not finalize and state == 'BUDGET_EXHAUSTED':
+            raise DeliveryError(f'{decision_path}: invalid normal-turn status')
         probe = stage / 'probe.md'
         if finalize:
             state = 'COMPLETED' if state == 'COMPLETED' else 'BUDGET_EXHAUSTED'
         if state == 'IN_PROGRESS':
-            if not probe.is_file() or not probe.read_text(encoding='utf-8').strip():
-                raise ValueError('Expert probe is missing or empty')
+            draft_text(probe)
             if (self.path / '.git-worktrees').exists():
-                candidates.mode(probe)
-        else:
+                try:
+                    candidates.mode(probe)
+                except ValueError as exc:
+                    raise DeliveryError(str(exc)) from exc
+
+        review = review_round(directory, finalize=finalize, revise=revise)
+        needs_verdict = review is not None and (
+            json.loads((review / 'outcome.json').read_text(encoding='utf-8'))['kind'] == 'candidate')
+        verdict = decision.get('verdict')
+        if needs_verdict:
+            if (not isinstance(verdict, dict) or verdict.get('decision') not in ('accept', 'reject')
+                    or not isinstance(verdict.get('reason'), str) or not verdict['reason'].strip()):
+                raise DeliveryError(f'{decision_path}: verdict requires accept or reject and a nonempty reason')
+        elif 'verdict' in decision:
+            raise DeliveryError(f'{decision_path}: unexpected verdict without a candidate to review')
+        if 'policy_state' in decision and not isinstance(decision['policy_state'], dict):
+            raise DeliveryError(f'{decision_path}: policy_state must be a JSON object')
+
+        if state != 'IN_PROGRESS':
             probe.unlink(missing_ok=True)
-        (stage / 'STATE.md').write_text(replace_state_header(text, state, max_rounds),
-                                       encoding='utf-8')
-        previous = None
-        if (self.path / '.git-worktrees').exists():
-            previous = candidates.pending_review(directory, finalize=finalize, revise=revise)
-        candidates.prepare_verdict(stage, previous)
-        stage.rename(directory / '.staging.commit')
-        self.publish_expert(directory)
+        (stage / 'STATE.md').write_text(state_header(state, max_rounds) + '\n' + text.lstrip('\n'), encoding='utf-8')
+        if review:
+            published = {'status': state}
+            if needs_verdict:
+                published['verdict'] = {'decision': verdict['decision'], 'reason': verdict['reason']}
+            if 'policy_state' in decision:
+                published['policy_state'] = decision['policy_state']
+            write_json(decision_path, published)
+        else:
+            decision_path.unlink()
+        commit = directory / (REVIEW_COMMIT if review else EXPERT_COMMIT)
+        stage.rename(commit)
+        return commit
+
+    def prepare_result(self, directory):
+        stage = directory / '.staging.executor'
+        draft_text(stage / 'result.md')
+        outcome_path = stage / 'outcome.json'
+        outcome = draft_json(outcome_path)
+        kind = outcome.get('kind')
+        if kind not in ('diagnostic', 'candidate'):
+            raise DeliveryError(f'{outcome_path}: kind must be diagnostic or candidate')
+        candidate_record = directory / 'candidate.json'
+        has_candidate = candidate_record.exists() and not json.loads(candidate_record.read_text(encoding='utf-8')).get('resolved')
+        if kind == 'diagnostic' and has_candidate:
+            raise DeliveryError(f'{outcome_path}: an unresolved Git candidate cannot be published as diagnostic')
+        if kind == 'candidate' and not has_candidate:
+            raise ValueError(f'{outcome_path}: candidate requires a retained Git worktree')
+        write_json(outcome_path, {'kind': kind})
+        stage.rename(directory / RESULT_COMMIT)
 
     def recover(self, *, publish=True):
         """Under the writer lock, after owned processes have ended, finish publication."""
         for directory in sorted((self.path / "steps").glob("step-*")):
-            if publish and (directory / ".staging.commit").exists():
+            if publish:
                 try:
-                    self.publish_expert(directory)
+                    for name in (EXPERT_COMMIT, REVIEW_COMMIT):
+                        if (directory / name).exists():
+                            self.publish_expert(directory / name)
+                    if (directory / RESULT_COMMIT).exists():
+                        self.publish_result(directory)
                 except (OSError, ValueError) as exc:
                     # Recovery precedes creation of the new execution record.
                     (self.path / '.last-error').write_text(str(exc), encoding='utf-8')
                     raise
-            stage = directory / ".staging.expert"
-            if stage.exists():
-                shutil.rmtree(stage)
-            for name in (".staging.result.md", ".expert.prompt.md",
+            for name in ('.staging.expert', '.staging.executor'):
+                stage = directory / name
+                if stage.exists():
+                    shutil.rmtree(stage)
+            for name in (".expert.prompt.md",
                          ".executor.prompt.md", ".expert_finalize.prompt.md", ".expert_revise.prompt.md"):
                 (directory / name).unlink(missing_ok=True)
 
-    def publish_expert(self, directory):
-        commit = directory / '.staging.commit'
-        receipt = commit / 'verdict.json'
-        if receipt.exists():
-            verdict = json.loads(receipt.read_text())
-            previous = directory.with_name(verdict.pop('round'))
-            candidates.Candidate(self, previous).apply(verdict)
-            receipt.unlink()
+    def publish_expert(self, commit):
+        directory = commit.parent
+        decision = commit / 'decision.json'
+        if decision.exists():
+            target = publication_review(commit)
+            verdict = json.loads(decision.read_text(encoding='utf-8')).get('verdict')
+            if verdict and (self.path / '.git-worktrees').exists():
+                candidates.Candidate(self, target).apply(verdict['decision'])
+            os.replace(decision, target / decision.name)
         for name, target in [('STATE.md', self.path / 'STATE.md'), ('probe.md', directory / 'probe.md')]:
             source = commit / name
             if source.exists():
                 os.replace(source, target)
+        commit.rmdir()
+
+    def publish_result(self, directory):
+        commit = directory / RESULT_COMMIT
+        outcome = commit / 'outcome.json'
+        if outcome.exists():
+            if json.loads(outcome.read_text(encoding='utf-8'))['kind'] == 'candidate':
+                candidates.Candidate(self, directory).snapshot()
+            os.replace(outcome, directory / outcome.name)
+        result = commit / 'result.md'
+        if result.exists():
+            os.replace(result, directory / result.name)
         commit.rmdir()

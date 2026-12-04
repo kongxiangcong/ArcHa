@@ -104,41 +104,18 @@ class Candidate:
                 '--no-color', '--submodule=short',
                 '--src-prefix=a/', '--dst-prefix=b/', self.data['base'], self.data['commit'], '--', stdout=patch)
 
-    def apply(self, verdict):
+    def apply(self, decision):
         if self.data.get('resolved'):
             return
         base, commit = self.data['base'], self.data['commit']
-        if 'decision' not in self.data:
-            self.data.update(verdict)
-            save(self.record, self.data)
         registered = self.tree.exists() or self.admin.exists()
         if registered:
             self.verify()
             if self.tree.exists() and git(self.tree, 'rev-parse', 'HEAD') != commit:
                 raise ValueError(f'candidate HEAD changed after snapshot: {self.tree}')
-        if self.data['decision'] == 'accept' and git(self.project, 'rev-parse', self.ref) != commit:
+        if decision == 'accept' and git(self.project, 'rev-parse', self.ref) != commit:
             git(self.project, 'update-ref', '--no-deref', self.ref, commit, base)
         if registered:
             git(self.project, 'worktree', 'remove', str(self.tree))
         self.data['resolved'] = True
         save(self.record, self.data)
-
-
-def pending_review(directory, *, finalize=False, revise=False):
-    previous = directory if finalize else directory.with_name(f'step-{int(directory.name[5:]) - 1:02d}')
-    record = previous / 'candidate.json'
-    if not revise and record.exists() and not json.loads(record.read_text()).get('resolved'):
-        return previous
-
-
-def prepare_verdict(stage, previous):
-    path = stage / 'verdict.json'
-    if previous is None:
-        if path.exists():
-            raise ValueError('unexpected verdict without a candidate to review')
-        return
-    verdict = json.loads(path.read_text(encoding='utf-8'))
-    if (not isinstance(verdict, dict) or verdict.get('decision') not in ('accept', 'reject')
-            or not isinstance(verdict.get('reason'), str) or not verdict['reason'].strip()):
-        raise ValueError('verdict.json requires accept or reject and a nonempty reason')
-    save(path, dict(round=previous.name, decision=verdict['decision'], reason=verdict['reason']))
