@@ -14,11 +14,17 @@ def crash_step(project, boundary):
 import os, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from opc.cli import main
+from opc.core import candidates
 replace = os.replace
 rename = pathlib.Path.rename
 rmdir = pathlib.Path.rmdir
 write = pathlib.Path.write_text
+git = candidates.git
 boundary = sys.argv[3]
+def remove_worktree(cwd, *args, **kwargs):
+    result = git(cwd, *args, **kwargs)
+    if boundary == 'after-worktree-remove' and args[:2] == ('worktree', 'remove'): os._exit(73)
+    return result
 def move(source, target):
     name = pathlib.Path(source).name
     if boundary == 'before-' + name: os._exit(73)
@@ -44,6 +50,7 @@ def prepare(path, *args, **kwargs):
         os._exit(73)
     return result
 pathlib.Path.write_text = prepare
+candidates.git = remove_worktree
 os.replace = move
 pathlib.Path.rename = promote
 pathlib.Path.rmdir = remove

@@ -11,6 +11,10 @@ from opc.tests.worker_fixture import attempt_file
 P19_HANDOFF = """## Handoff
 
 With a single destination write transaction and AGU-only changes, no viable candidate emerged.
+```sh
+# Keep the original command for reproduction
+## This comment is part of the example
+```
 Reopen this branch if split destination writes are authorized as independent legal transactions.
 See the P19 result and write-timing.txt for the exclusion evidence.
 """

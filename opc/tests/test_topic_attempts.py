@@ -82,6 +82,59 @@ else:
     assert (topic / 'steps/step-01/probe.md').read_text() == 'Check the boundary of the observation.'
 
 
+def test_executor_repairs_staged_supporting_evidence_without_rerunning(project):
+    topic = pending_probe(project)
+    executor(project, """
+import pathlib, sys
+output, topic = map(pathlib.Path, sys.argv[1:])
+prompt = sys.stdin.read()
+evidence = output.with_name('measurements.txt')
+if 'Task: repair delivery' in prompt:
+    assert 'undeclared' in prompt and str(evidence) in prompt
+    evidence.rename(output.parent.parent / evidence.name)
+else:
+    with (topic / 'experiment-runs').open('a') as runs:
+        runs.write('measured\\n')
+    output.write_bytes(b'Observed 21 samples. See measurements.txt.\\r\\n')
+    output.with_name('outcome.json').write_text('{"kind":"diagnostic"}')
+    evidence.write_text('Raw observations')
+""")
+    status = cli(project, 'step')
+    step = topic / 'steps/step-01'
+    assert status['completed_rounds'] == 1 and not status['publishing']
+    assert (topic / 'experiment-runs').read_text() == 'measured\n'
+    assert (step / 'result.md').read_bytes() == b'Observed 21 samples. See measurements.txt.\r\n'
+    assert (step / 'measurements.txt').read_text() == 'Raw observations'
+    receipt = json.loads(attempt_file(step, 'executor', 'receipt.json').read_text())
+    assert receipt['repair'] and receipt['publication']['status'] == 'published'
+
+
+def test_expert_extra_staged_evidence_cannot_block_publication_recovery(project):
+    topic = pending_probe(project)
+    cli(project, 'step')
+    worker(project, """
+evidence = state.with_name('measurements.txt')
+if 'Task: repair delivery' in prompt:
+    assert 'undeclared' in prompt and str(evidence) in prompt
+    assert 'Do not include verdict' in prompt
+    evidence.rename(state.parent.parent / evidence.name)
+else:
+    assert 'Do not run the next experiment' in prompt
+    assert 'Do not include verdict' in prompt
+    state.write_text('The observations establish a boundary. See measurements.txt.')
+    state.with_name('decision.json').write_text('{"status":"COMPLETED"}')
+    evidence.write_text('Existing observations')
+""")
+    status = cli(project, 'step')
+    step = topic / 'steps/step-01'
+    assert status['status'] == 'COMPLETED' and not status['publishing']
+    assert status['reviewed_rounds'] == 1
+    assert (step / 'measurements.txt').read_text() == 'Existing observations'
+    assert (topic / 'STATE.md').read_text().endswith('The observations establish a boundary. See measurements.txt.')
+    receipt = json.loads(attempt_file(step, 'expert_finalize', 'receipt.json').read_text())
+    assert receipt['repair'] and receipt['publication']['status'] == 'published'
+
+
 @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux orphan Worker recovery')
 def test_controller_interruption_during_repair_preserves_drafts_without_publishing(project):
     topic = pending_probe(project)

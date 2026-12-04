@@ -51,7 +51,7 @@ if prompt.startswith('Role: expert'):
 else:
     source = cwd / 'source'
     original = source.read_text()
-    if number != 3:
+    if number != 3 and not (topic / 'unchanged').is_file():
         assert cwd != topic.parents[2]
         source.write_text(str(number))
         (cwd / 'binary').write_bytes(bytes([0, number, 255]))
@@ -213,6 +213,28 @@ def test_diagnostic_cannot_hide_retained_git_candidate(project):
     assert not (step / 'outcome.json').exists() and not (step / 'result.md').exists()
 
 
+@pytest.mark.parametrize('boundary', ['after-commit', 'after-worktree-remove', 'after-outcome.json'])
+def test_unchanged_git_worktree_can_publish_a_diagnostic_and_recover(project, boundary):
+    topic = setup(project, 1)
+    (topic / 'diagnostic').touch()
+    (topic / 'unchanged').touch()
+    cli(project, 'step')
+    crash_step(project, boundary)
+    step = topic / 'steps/step-01'
+    original = record(step)
+    assert cli(project, 'status')['publishing']
+    (topic / 'unchanged').unlink()  # A repeated Executor would modify its source.
+    status = cli(project, 'step')
+
+    assert status['status'] == 'BUDGET_EXHAUSTED' and status['reviewed_rounds'] == 1
+    assert not status['publishing'] and status['baseline_ref'] == original['base']
+    assert record(step) == {**original, 'resolved': True}
+    assert not (project / '.archa/worktrees' / original['id']).exists()
+    assert json.loads((step / 'outcome.json').read_text()) == {'kind': 'diagnostic'}
+    assert (step / 'result.md').read_text() == 'original'
+    assert not (step / 'candidate.patch').exists()
+
+
 def test_reject_recovery_waits_for_confirmed_git_baseline(project):
     topic = setup(project, 2)
     (topic / 'regression').touch()
@@ -306,10 +328,11 @@ def test_snapshot_failure_preserves_experiment_for_recovery(project):
     assert 'GIT binary patch' in (step / 'candidate.patch').read_text()
 
 
-def test_prepared_result_requires_its_original_git_candidate_record(project):
+@pytest.mark.parametrize('boundary', ['after-commit', 'after-outcome.json'])
+def test_prepared_result_requires_its_original_git_candidate_record(project, boundary):
     topic = setup(project, 1)
     cli(project, 'step')
-    crash_step(project, 'after-commit')
+    crash_step(project, boundary)
     step = topic / 'steps/step-01'
     path = step / 'candidate.json'
     candidate = path.read_bytes()
@@ -324,3 +347,40 @@ def test_prepared_result_requires_its_original_git_candidate_record(project):
     assert cli(project, 'step')['status'] == 'BUDGET_EXHAUSTED'
     assert record(step)['id'] == json.loads(candidate)['id']
     assert (step / 'result.md').read_text() == 'original'
+
+
+@pytest.mark.parametrize('boundary', ['after-commit', 'after-outcome.json'])
+def test_prepared_result_waits_for_its_confirmed_git_baseline(project, boundary):
+    topic = setup(project, 1)
+    ref = json.loads((topic / '.git-worktrees').read_text())['ref']
+    cli(project, 'step')
+    crash_step(project, boundary)
+    step = topic / 'steps/step-01'
+    candidate = record(step)
+    other = git(project, '-c', 'user.name=test', '-c', 'user.email=test@example.org',
+                'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'different baseline')
+    git(project, 'update-ref', ref, other)
+
+    assert 'private Git baseline' in cli(project, 'step', ok=False)
+    status = cli(project, 'status')
+    assert status['publishing'] and status['completed_rounds'] == 0
+
+    git(project, 'update-ref', ref, candidate['base'])
+    assert cli(project, 'step')['status'] == 'BUDGET_EXHAUSTED'
+    assert record(step)['id'] == candidate['id']
+    assert (step / 'result.md').read_text() == 'original'
+
+
+def test_next_executor_refuses_private_ref_drift_after_formal_accept(project):
+    topic = setup(project, 2)
+    for _ in range(3):
+        cli(project, 'step')
+    accepted = record(topic / 'steps/step-01')
+    ref = json.loads((topic / '.git-worktrees').read_text())['ref']
+    assert cli(project, 'status')['baseline_ref'] == accepted['commit']
+    git(project, 'update-ref', ref, accepted['base'])
+
+    assert 'private Git baseline' in cli(project, 'step', ok=False)
+    step = topic / 'steps/step-02'
+    assert not (step / 'result.md').exists()
+    assert not (step / 'candidate.json').exists()

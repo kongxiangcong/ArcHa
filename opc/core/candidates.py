@@ -28,7 +28,7 @@ def enable(w):
         ref = 'refs/archa/' + uuid.uuid4().hex + '/baseline'
         base = git(w.project, 'rev-parse', 'HEAD')
         git(w.project, 'update-ref', ref, base, '')
-        save(path, {'ref': ref})
+        save(path, {'ref': ref, 'base': base})
 
 
 def mode(probe):
@@ -40,17 +40,27 @@ def mode(probe):
     raise ValueError(f'{probe}: expected WORKSPACE: git-worktree or WORKSPACE: read-only on first line')
 
 
+def check_baseline(project, context, ref, allowed):
+    current = git(project, 'rev-parse', '--verify', ref)
+    if allowed and current not in allowed:
+        raise ValueError(f'{context}: private Git baseline {ref} is {current}; '
+                         f'expected {" or ".join(allowed)}')
+    return current
+
+
 class Candidate:
-    def __init__(self, w, directory, *, create=False):
+    def __init__(self, w, directory, *, base=None):
         self.project = w.project
         self.directory = directory
         self.record = directory / 'candidate.json'
         self.ref = json.loads((w.path / '.git-worktrees').read_text())['ref']
-        if create and not self.record.exists():
-            self.data = dict(id=uuid.uuid4().hex, base=git(w.project, 'rev-parse', self.ref))
+        if base is not None and not self.record.exists():
+            self.data = dict(id=uuid.uuid4().hex, base=base)
             save(self.record, self.data)
         else:
             self.data = json.loads(self.record.read_text())
+        if base is not None and self.data['base'] != base:
+            raise ValueError(f'{self.record}: candidate base {self.data["base"]} differs from confirmed Git baseline {base}')
         self.tree = w.control / 'worktrees' / self.data['id']
         if self.tree.resolve() != self.tree or self.tree.parent != w.control / 'worktrees':
             raise ValueError(f'invalid candidate path: {self.tree}')
@@ -83,6 +93,27 @@ class Candidate:
             self.data['ready'] = True
             save(self.record, self.data)
 
+    def check_baseline(self, *allowed):
+        return check_baseline(self.project, self.directory, self.ref, allowed)
+
+    def require_unchanged(self):
+        if not self.data.get('ready'):
+            raise ValueError(f'expected owned detached worktree: {self.tree}')
+        self.verify()
+        if (git(self.tree, 'rev-parse', 'HEAD') != self.data['base']
+                or git(self.tree, 'status', '--porcelain', '--ignore-submodules=none')):
+            raise ValueError(f'{self.directory}: an unresolved Git candidate with changes cannot be published as diagnostic')
+
+    def discard_unchanged(self):
+        self.check_baseline(self.data['base'])
+        if self.data.get('resolved'):
+            return
+        if self.tree.exists() or self.admin.exists():
+            self.require_unchanged()
+            git(self.project, 'worktree', 'remove', str(self.tree))
+        self.data['resolved'] = True
+        save(self.record, self.data)
+
     def snapshot(self):
         self.verify()
         if 'commit' not in self.data:
@@ -99,20 +130,27 @@ class Candidate:
                 raise ValueError(f'candidate contains changes outside its Git snapshot: {self.tree}')
             self.data['commit'] = head
             save(self.record, self.data)
+        elif git(self.tree, 'rev-parse', 'HEAD') != self.data['commit']:
+            raise ValueError(f'candidate HEAD changed after snapshot: {self.tree}')
         with (self.directory / 'candidate.patch').open('wb') as patch:
             git(self.tree, 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
                 '--no-color', '--submodule=short',
                 '--src-prefix=a/', '--dst-prefix=b/', self.data['base'], self.data['commit'], '--', stdout=patch)
+
+    def require_snapshot(self):
+        self.verify()
+        patch = self.directory / 'candidate.patch'
+        if not self.data.get('commit') or not patch.is_file():
+            raise ValueError(f'{self.directory}: prepared result requires its original Git candidate commit and {patch.name}')
+        if git(self.tree, 'rev-parse', 'HEAD') != self.data['commit']:
+            raise ValueError(f'candidate HEAD changed after snapshot: {self.tree}')
 
     def apply(self, decision):
         base, commit = self.data['base'], self.data['commit']
         resolved = self.data.get('resolved')
         expected = commit if decision == 'accept' else base
         allowed = (base, commit) if decision == 'accept' and not resolved else (expected,)
-        current = git(self.project, 'rev-parse', '--verify', self.ref)
-        if current not in allowed:
-            raise ValueError(f'{self.directory}: private Git baseline {self.ref} is {current}; '
-                             f'expected {" or ".join(allowed)}')
+        current = self.check_baseline(*allowed)
         if resolved:
             return
         registered = self.tree.exists() or self.admin.exists()

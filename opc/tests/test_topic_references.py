@@ -126,16 +126,20 @@ def test_invalid_candidate_references_prevent_result_publication(project, baseli
     assert not (topic / 'steps/step-01/outcome.json').exists()
 
 
-def test_candidate_must_use_the_accepted_baseline(project):
+@pytest.mark.parametrize('verdict,baseline,wrong_baseline', [
+    ('accept', FIRST, INITIAL),
+    ('reject', INITIAL, FIRST),
+])
+def test_candidate_must_use_the_confirmed_baseline(project, verdict, baseline, wrong_baseline):
     topic = configure(project)
     request(topic, outcome=candidate(INITIAL, FIRST))
     cli(project, 'step')
     cli(project, 'step')
-    request(topic, verdict='accept', outcome=candidate(INITIAL, SECOND))
+    request(topic, verdict=verdict, outcome=candidate(wrong_baseline, SECOND))
     cli(project, 'step')
 
     error = cli(project, 'step', ok=False)
-    assert f"baseline_ref {INITIAL!r} must match accepted baseline {FIRST!r}" in error
+    assert f"baseline_ref {wrong_baseline!r} must match confirmed baseline {baseline!r}" in error
     assert cli(project, 'status')['completed_rounds'] == 1
     assert not (topic / 'steps/step-02/result.md').exists()
 
