@@ -334,13 +334,16 @@ class TopicWorkspace:
 
     def publish_expert(self, commit):
         directory = commit.parent
-        decision = commit / 'decision.json'
-        if decision.exists():
+        if commit.name == REVIEW_COMMIT:
+            staged = commit / 'decision.json'
             target = publication_review(commit)
+            published = target / staged.name
+            decision = staged if staged.exists() else published
             verdict = json.loads(decision.read_text(encoding='utf-8')).get('verdict')
             if verdict and (self.path / '.git-worktrees').exists():
                 candidates.Candidate(self, target).apply(verdict['decision'])
-            os.replace(decision, target / decision.name)
+            if decision == staged:
+                os.replace(staged, published)
         for name, target in [('STATE.md', self.path / 'STATE.md'), ('probe.md', directory / 'probe.md')]:
             source = commit / name
             if source.exists():
