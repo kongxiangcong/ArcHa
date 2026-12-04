@@ -30,6 +30,7 @@ export const api = {
     role: Role,
     after_seq = 0,
     stream: string | null = null,
+    attempt?: string,
   ) =>
     read<EventBatch>(
       `/topics/${encodeURIComponent(topic)}/steps/${step}/events?` +
@@ -37,6 +38,7 @@ export const api = {
           role,
           after_seq: String(after_seq),
           ...(stream === null ? {} : { stream }),
+          ...(attempt === undefined ? {} : { attempt }),
         }),
     ),
   resume: (topic: string, add_rounds?: number, debug_probes?: boolean) =>

@@ -1,13 +1,16 @@
 """Topic authoritative documents and prepared-output publication."""
 from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import time
 from urllib.parse import urlsplit
 
 from . import candidates
+from .attempts import Attempt, attempt_paths
 from .platform import lock_writer, unlock_writer
 from ..scaffold.templates import STATE, goal_template
 
@@ -189,9 +192,21 @@ class TopicWorkspace:
         return committed
 
     def status(self):
-        state, budget = self.state()
-        rounds = self.rounds()
-        prepared = self.prepared_publication()
+        status, _ = self._observation()
+        return status
+
+    def _observation(self):
+        while True:
+            prepared = self.prepared_publication()
+            state, budget = self.state()
+            rounds = self.rounds()
+            published = list(self.published_rounds(rounds, prepared))
+            status = self._status(state, budget, rounds, prepared, published)
+            # A commit marker fences reads of its official paths until publication completes.
+            if prepared == self.prepared_publication():
+                return status, published
+
+    def _status(self, state, budget, rounds, prepared, published):
         completed = sum(complete for _, complete in rounds)
         if completed > budget or (rounds and not rounds[-1][1] and len(rounds) > budget):
             raise ValueError('MAX_ROUNDS does not cover committed rounds and pending probe')
@@ -211,7 +226,6 @@ class TopicWorkspace:
         if prepared:
             state, action = 'IN_PROGRESS', 'publishing'
             current = int(prepared.parent.name[5:])
-        published = list(self.published_rounds(rounds, prepared))
         return dict(**runtime, debug_probes=debug,
                     probe_breakpoint=debug and action == 'executor' and runtime['activity'] == 'idle' and not error,
                     topic=self.topic, status=state, max_rounds=budget, error=error,
@@ -226,18 +240,16 @@ class TopicWorkspace:
 
     def published_rounds(self, rounds, prepared):
         """Read the formal round documents visible across the publication boundary."""
-        result_pending = prepared.parent if prepared and prepared.name == RESULT_COMMIT else None
-        review_pending = publication_review(prepared)
+        hidden_result = prepared.parent if prepared is not None and prepared.name == RESULT_COMMIT else None
+        hidden_review = publication_review(prepared)
         for number, complete in rounds:
             directory = self.path / 'steps' / f'step-{number:02d}'
-            if not complete or directory == result_pending:
-                continue
-            outcome = directory / 'outcome.json'
-            decision = directory / 'decision.json'
-            yield (number, directory,
-                   json.loads(outcome.read_text(encoding='utf-8')) if outcome.is_file() else None,
-                   json.loads(decision.read_text(encoding='utf-8'))
-                   if directory != review_pending and decision.is_file() else None)
+            if complete and directory != hidden_result:
+                outcome, decision = directory / 'outcome.json', directory / 'decision.json'
+                yield (number, directory,
+                       json.loads(outcome.read_text(encoding='utf-8')) if outcome.is_file() else None,
+                       json.loads(decision.read_text(encoding='utf-8'))
+                       if directory != hidden_review and decision.is_file() else None)
 
     def _progress(self, published, prepared, state, round_count):
         reviewed = 0
@@ -246,6 +258,8 @@ class TopicWorkspace:
         pending = False
         review_pending = publication_review(prepared)
         for number, directory, outcome, decision in published:
+            # Only the latest result can still need review, including when its
+            # review marker already covers a replaced decision or next probe.
             awaiting_review = directory == review_pending or (number == round_count and state == 'IN_PROGRESS')
             recorded = outcome is not None and (decision is not None or awaiting_review)
             known = known and recorded
@@ -274,6 +288,38 @@ class TopicWorkspace:
         return dict(reviewed_rounds=reviewed if known else None, pending_verdict=pending,
                     baseline_ref=baseline, handoff=handoff, verdict=verdict,
                     **({'policy_state': policy_state} if policy_state is not None else {}))
+
+    def wait_for_publications(self, after_seq=0, timeout=0):
+        if after_seq < 0:
+            raise ValueError('after-seq must be nonnegative')
+        if timeout < 0 or not math.isfinite(timeout):
+            raise ValueError('timeout must be finite and nonnegative')
+        deadline = time.monotonic() + timeout
+        while True:
+            status, published = self._observation()
+            latest_seq, notifications = self._publication_notifications(published, after_seq)
+            ready = status['error'] is not None or (
+                not status['publishing'] and (latest_seq > after_seq or status['status'] != 'IN_PROGRESS'))
+            remaining = deadline - time.monotonic()
+            if ready or remaining <= 0:
+                return dict(**status, latest_seq=latest_seq, notifications=notifications, timed_out=not ready)
+            time.sleep(min(.25, remaining))
+
+    def _publication_notifications(self, published, after_seq):
+        latest_seq, notifications = 0, []
+        for number, directory, outcome, decision in published:
+            step = directory.relative_to(self.project).as_posix()
+            if outcome is not None:
+                latest_seq = 2 * number - 1
+                if latest_seq > after_seq:
+                    notifications.append(dict(seq=latest_seq, round=number, kind='result',
+                                              outcome=outcome, result_path=f'{step}/result.md'))
+            if decision is not None:
+                latest_seq = 2 * number
+                if latest_seq > after_seq:
+                    notifications.append(dict(seq=latest_seq, round=number, kind='review',
+                                              decision_path=f'{step}/decision.json', **decision))
+        return latest_seq, notifications
 
     def require_delivery_contract(self):
         for result in (self.path / 'steps').glob('step-*/result.md'):
@@ -462,6 +508,10 @@ class TopicWorkspace:
         """Under the writer lock, after owned processes have ended, finish publication."""
         git_mode = (self.path / '.git-worktrees').exists()
         for directory in sorted((self.path / "steps").glob("step-*")):
+            attempts = attempt_paths(directory)
+            attempt = Attempt(attempts[-1]) if attempts else None
+            publication = (attempt.read()['publication']['status']
+                           if attempt and attempt.receipt.exists() else None)
             if publish:
                 try:
                     for name in (EXPERT_COMMIT, REVIEW_COMMIT):
@@ -476,13 +526,23 @@ class TopicWorkspace:
                             self.check_prepared_references(commit)
                         self.publish_result(directory)
                 except (OSError, ValueError) as exc:
+                    if publication == 'pending':
+                        attempt.publication_failed(exc)
                     # Recovery precedes creation of the new execution record.
                     (self.path / '.last-error').write_text(str(exc), encoding='utf-8')
                     raise
-            for name in ('.staging.expert', '.staging.executor'):
+            stages = ('.staging.expert', '.staging.executor')
+            staged = False
+            for name in stages:
                 stage = directory / name
                 if stage.exists():
+                    staged = True
+                    if publication in ('unsubmitted', 'pending'):
+                        attempt.preserve_draft(stage, 'Interrupted before delivery was prepared', interrupted=True)
                     shutil.rmtree(stage)
+            if publication == 'pending' and not staged and not any(
+                    (directory / name).exists() for name in (EXPERT_COMMIT, REVIEW_COMMIT, RESULT_COMMIT)):
+                attempt.published(self.project)
             for name in (".expert.prompt.md",
                          ".executor.prompt.md", ".expert_finalize.prompt.md", ".expert_revise.prompt.md"):
                 (directory / name).unlink(missing_ok=True)

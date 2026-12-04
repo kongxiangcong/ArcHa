@@ -8,20 +8,14 @@ from .telemetry import Telemetry
 from .log_tail import LogTail
 
 
-def invoke(workspace, role, prompt, state_file, output_file, log_file, *, workdir=None):
-    spec = configuration(workspace)['expert' if role.startswith('expert') else role]
-    if output_file != state_file:
-        output_file.unlink(missing_ok=True)
-    prompt_file = log_file.with_suffix('.prompt.md')
-    prompt_file.write_text(prompt, encoding='utf-8')
+def invoke(workspace, role, state_file, output_file, attempt, *, workdir=None):
+    log_file, prompt_file = attempt.path / 'worker.log', attempt.path / 'prompt.md'
     command = None
+    outcome, code, context = 'failed', None, None
     try:
-        # Reset raw output before publishing the new event stream.
-        with log_file.open('wb'):
-            pass
+        spec = configuration(workspace)['expert' if role.startswith('expert') else role]
         telemetry = Telemetry(log_file, role, spec['provider'])
         tail = LogTail(telemetry, spec['provider'])
-        outcome, code, context = 'failed', None, None
         try:
             command = launch(ProviderRequest(role, workdir or workspace.project, workspace.path, prompt_file,
                                              state_file, output_file, spec))
@@ -50,8 +44,11 @@ def invoke(workspace, role, prompt, state_file, output_file, log_file, *, workdi
         finally:
             tail.finish()
             telemetry.finish(outcome, code, context)
+    except (OSError, ValueError) as exc:
+        context = str(exc)
+        raise
     finally:
+        attempt.record_exit(outcome, code, context)
         if command is not None:
             for path in command.cleanup_paths:
                 path.unlink(missing_ok=True)
-        prompt_file.unlink(missing_ok=True)

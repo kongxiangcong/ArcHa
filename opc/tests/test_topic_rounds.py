@@ -1,7 +1,7 @@
 """Round scheduling through the deployed project-local CLI."""
 import json
 
-from opc.tests.worker_fixture import custom
+from opc.tests.worker_fixture import attempt_file, custom
 from opc.tests.test_topic_cli import project, cli, scripted
 
 
@@ -10,15 +10,16 @@ def test_last_round_is_digested_without_dispatching_another_probe(project):
     scripted(project)
     cli(project, 'step')
     cli(project, 'step')
-    before = project / '.archa/topics/research/steps/step-01/.expert.log'
+    step = project / '.archa/topics/research/steps/step-01'
+    before = attempt_file(step, 'expert', 'worker.log')
     original = before.read_text()
     result = cli(project, 'step')
     assert result['status'] == 'BUDGET_EXHAUSTED'
     assert result['completed_rounds'] == 1
     assert result['current_round'] == 1
     assert before.read_text() == original
-    assert before.with_name('.expert_finalize.log').is_file()
-    assert not before.parent.with_name('step-02').exists()
+    assert attempt_file(step, 'expert_finalize', 'worker.log').is_file()
+    assert not step.with_name('step-02').exists()
 
 
 def execute(project, command, *args, code):
@@ -161,7 +162,7 @@ def test_finalize_can_complete_and_context_excludes_old_rounds_and_logs(project)
     cli(project, 'step')
     topic = project / '.archa/topics/research'
     (topic / 'steps/step-01/result.md').write_text('OLD_RESULT_MUST_NOT_BE_INJECTED')
-    (topic / 'steps/step-02/.executor.log').write_text('LOG_MUST_NOT_BE_INJECTED')
+    attempt_file(topic / 'steps/step-02', 'executor', 'worker.log').write_text('LOG_MUST_NOT_BE_INJECTED')
     worker(project, """
 assert 'OLD_RESULT_MUST_NOT_BE_INJECTED' not in prompt
 assert 'LOG_MUST_NOT_BE_INJECTED' not in prompt

@@ -1,5 +1,5 @@
 """Control behavior through deployed CLI and real concurrent processes."""
-from opc.tests.worker_fixture import custom
+from opc.tests.worker_fixture import attempt_file, custom
 import json
 import os
 import subprocess
@@ -46,7 +46,7 @@ def test_stop_waits_then_edit_pending_probe_and_retry(project):
         process.communicate(timeout=5)
         assert process.returncode != 0
         assert cli(project, 'stop')['activity'] == 'idle'
-        assert 'running now' in (project / '.archa/topics/research/steps/step-01/.executor.log').read_text()
+        assert 'running now' in attempt_file(project / '.archa/topics/research/steps/step-01', 'executor', 'worker.log').read_text()
         probe = project / '.archa/topics/research/steps/step-01/probe.md'
         probe.write_text('Human corrected question')
         scripted(project)

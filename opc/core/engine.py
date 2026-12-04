@@ -2,7 +2,8 @@
 from contextlib import contextmanager
 import re
 from . import candidates
-from .workspace import TopicWorkspace
+from .attempts import Attempt
+from .workspace import DeliveryError, TopicWorkspace, draft_text, review_round
 from ..adapters.prompts import prompt
 from ..adapters.worker import invoke
 
@@ -102,13 +103,70 @@ class TopicEngine:
                 candidate.prepare()
             elif (directory / 'candidate.json').exists():
                 raise ValueError('started candidate requires its original worktree probe')
-        invoke(w, role, prompt(w, role, directory, state_file, output_file),
-               state_file, output_file, directory / f'.{role}.log',
-               workdir=candidate.tree if candidate else w.project)
+        finalize = role == 'expert_finalize'
         if expert:
-            commit = w.prepare_expert(directory, status['max_rounds'], finalize=role == 'expert_finalize', revise=revise)
-            w.publish_expert(commit)
+            body = state_file
+            targets = [w.path / 'STATE.md']
+            if not finalize:
+                targets.append(directory / 'probe.md')
+            review = review_round(directory, finalize=finalize, revise=revise)
+            if review:
+                targets.append(review / 'decision.json')
         else:
-            w.prepare_result(directory)
-            w.publish_result(directory)
+            body = output_file
+            targets = [directory / name for name in ('result.md', 'outcome.json', 'candidate.json', 'candidate.patch')]
+        message = prompt(w, role, directory, state_file, output_file)
+        original_body = None
+        for repair in (False, True):
+            check_stop(w)
+            attempt = Attempt.start(directory, role, message, repair=repair)
+            try:
+                invoke(w, role, state_file, output_file, attempt,
+                       workdir=candidate.tree if candidate else w.project)
+                if repair and body.read_bytes() != original_body.read_bytes():
+                    raise DeliveryError(f'{body}: repair changed the original body')
+                attempt.stage_publication(w.project, targets)
+                if expert:
+                    commit = w.prepare_expert(directory, status['max_rounds'], finalize=finalize, revise=revise)
+                else:
+                    w.prepare_result(directory)
+            except DeliveryError as exc:
+                attempt.preserve_draft(stage, exc)
+                if repair:
+                    raise
+                original_body = attempt.path / 'drafts' / body.name
+                try:
+                    draft_text(original_body)
+                except DeliveryError:
+                    raise exc from None
+                message = repair_prompt(role, body, exc, git_worktrees=(w.path / '.git-worktrees').exists())
+            except (OSError, ValueError) as exc:
+                attempt.preserve_draft(stage, exc)
+                raise
+            else:
+                break
+        try:
+            if expert:
+                w.publish_expert(commit)
+            else:
+                w.publish_result(directory)
+        except (OSError, ValueError) as exc:
+            attempt.publication_failed(exc)
+            raise
+        attempt.published(w.project)
         return w.status()
+
+
+def repair_prompt(role, body, error, *, git_worktrees):
+    if role.startswith('expert'):
+        contract = ('Write decision.json as a JSON object with status. Include verdict (accept or reject and a '
+                    'nonempty reason) when reviewing a candidate. Include policy_state only if already decided.')
+        if role != 'expert_finalize':
+            contract += ' IN_PROGRESS requires a probe.md.'
+    else:
+        contract = 'Write outcome.json as a JSON object with kind diagnostic or candidate according to the draft.'
+        if not git_worktrees:
+            contract += ' Candidate outcomes require baseline_ref and candidate_ref for the measured comparison.'
+    return (f'Role: {role}\nTask: repair delivery\nError: {error}\n'
+            f'Existing draft body: {body}\nDeliver the required files in {body.parent}.\n{contract}\n'
+            'Fix only the delivery error. Preserve the draft body and measured facts. Do not rerun the experiment.\n')
