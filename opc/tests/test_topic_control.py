@@ -84,10 +84,17 @@ def test_competing_topics_and_stale_stop_do_not_affect_new_execution(project):
     cli(project, 'init', '--topic', 'other', '--goal', 'Other question')
     process = start(project)
     try:
-        first = wait_running(project)['execution']['id']
+        running = wait_running(project)
+        first = running['execution']['id']
+        assert running['activity'] == 'running'
+        assert running['execution_lock_held'] and running['active_topic'] == 'research'
         assert 'lock is held' in cli(project, 'step', ok=False)
         assert 'lock is held' in cli(project, 'step', '--topic', 'other', ok=False)
-        assert cli(project, 'stop', '--topic', 'other')['activity'] == 'idle'
+        other = cli(project, 'status', '--topic', 'other')
+        assert other['activity'] == 'other_topic'
+        assert other['execution_lock_held'] and other['active_topic'] == 'research'
+        assert other['execution'] is None
+        assert cli(project, 'stop', '--topic', 'other')['activity'] == 'other_topic'
         assert process.poll() is None
         cli(project, 'stop')
         process.communicate(timeout=5)
