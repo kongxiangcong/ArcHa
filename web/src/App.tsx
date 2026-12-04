@@ -43,6 +43,75 @@ function Sparkline({ detail }: { detail: TopicDetail }) {
     </figure>
   );
 }
+
+function TopicProgress({ detail }: { detail: TopicDetail }) {
+  const activity = phase(detail);
+  const badge = detail.publishing ? "发布中" : activity;
+  const verdict = detail.verdict
+    ? detail.verdict.decision === "accept"
+      ? "已接受"
+      : "已拒绝"
+    : detail.pending_verdict == null
+      ? "未知"
+      : detail.pending_verdict
+        ? "待审"
+        : "无待审候选";
+  return (
+    <section aria-label="专题运行态摘要">
+      <h2>运行态</h2>
+      <div className="spread">
+        <span className="badge">{badge}</span>
+        {badge !== activity && <small>{activity}</small>}
+      </div>
+      <dl className="topic-progress">
+        <div>
+          <dt>已执行</dt>
+          <dd>
+            {detail.completed_rounds} / {detail.max_rounds} 轮
+          </dd>
+        </div>
+        <div>
+          <dt>已审核</dt>
+          <dd>{detail.reviewed_rounds ?? "未知"}</dd>
+        </div>
+        <div>
+          <dt>正式基线</dt>
+          <dd>{detail.baseline_ref ?? "未知"}</dd>
+        </div>
+        <div>
+          <dt>候选裁决</dt>
+          <dd>{verdict}</dd>
+        </div>
+        {detail.policy_state &&
+          Object.entries(detail.policy_state).map(([key, value]) => (
+            <div key={key}>
+              <dt>{key === "low_gain_streak" ? "连续低收益轮次" : key}</dt>
+              <dd>
+                {typeof value === "string" ? value : JSON.stringify(value)}
+              </dd>
+            </div>
+          ))}
+      </dl>
+      {detail.status === "COMPLETED" && <p>主目标达成</p>}
+      {detail.handoff ? (
+        <details>
+          <summary>最近实验 Handoff</summary>
+          <p className="progress-note">{detail.handoff}</p>
+        </details>
+      ) : (
+        !!detail.completed_rounds && <p>最近实验 Handoff 未知</p>
+      )}
+      {detail.verdict && (
+        <details>
+          <summary>裁决理由</summary>
+          <p className="progress-note">{detail.verdict.reason}</p>
+        </details>
+      )}
+      <Sparkline detail={detail} />
+    </section>
+  );
+}
+
 function Workbench({
   d,
   writable,
@@ -79,16 +148,7 @@ function Workbench({
         aria-label="专题导航"
       >
         {nav}
-        <section aria-label="专题运行态摘要">
-          <h2>运行态</h2>
-          <div className="spread">
-            <span className="badge">{phase(d)}</span>
-            <span>
-              {d.completed_rounds} / {d.max_rounds} 轮
-            </span>
-          </div>
-          <Sparkline detail={d} />
-        </section>
+        <TopicProgress detail={d} />
         <section>
           <h2>锚点材料</h2>
           {[
@@ -257,7 +317,9 @@ export default function App() {
             }}
           >
             <b>{t.topic}</b>
-            <small data-state={phase(t)}>{phase(t)}</small>
+            <small data-state={t.publishing ? "发布中" : phase(t)}>
+              {t.publishing ? "发布中" : phase(t)}
+            </small>
           </button>
         ))}
       </nav>

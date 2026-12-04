@@ -63,6 +63,18 @@ def publication_review(marker):
         return directory if (directory / 'result.md').exists() else previous_round(directory)
 
 
+def extract_handoff(text):
+    """Return the original first Handoff section, including its heading."""
+    heading = re.match(r'\A\s*(?:#[ \t]+[^\n]+\n\s*)?(##[ \t]+Handoff[ \t]*\n)', text)
+    if heading is None:
+        return None
+    body = text[heading.end():]
+    end = re.search(r'(?m)^#{1,2}[ \t]+', body)
+    section = body[:end.start()] if end else body
+    if section.strip():
+        return heading[1] + section
+
+
 def parse_state(text):
     lines = text.splitlines()
     if not lines or lines[0] != '# Exploration State':
@@ -199,16 +211,69 @@ class TopicWorkspace:
         if prepared:
             state, action = 'IN_PROGRESS', 'publishing'
             current = int(prepared.parent.name[5:])
+        published = list(self.published_rounds(rounds, prepared))
         return dict(**runtime, debug_probes=debug,
                     probe_breakpoint=debug and action == 'executor' and runtime['activity'] == 'idle' and not error,
                     topic=self.topic, status=state, max_rounds=budget, error=error,
                     completed_rounds=completed, next_action=action,
-                    current_round=current, publishing=prepared is not None)
+                    current_round=current, publishing=prepared is not None,
+                    **self._progress(published, prepared, state, len(rounds)))
 
     def prepared_publication(self):
         """The writer can have at most one prepared publication per topic."""
         return next((path for path in (self.path / 'steps').glob('step-*/.staging*.commit')
                      if path.name in (EXPERT_COMMIT, REVIEW_COMMIT, RESULT_COMMIT)), None)
+
+    def published_rounds(self, rounds, prepared):
+        """Read the formal round documents visible across the publication boundary."""
+        result_pending = prepared.parent if prepared and prepared.name == RESULT_COMMIT else None
+        review_pending = publication_review(prepared)
+        for number, complete in rounds:
+            directory = self.path / 'steps' / f'step-{number:02d}'
+            if not complete or directory == result_pending:
+                continue
+            outcome = directory / 'outcome.json'
+            decision = directory / 'decision.json'
+            yield (number, directory,
+                   json.loads(outcome.read_text(encoding='utf-8')) if outcome.is_file() else None,
+                   json.loads(decision.read_text(encoding='utf-8'))
+                   if directory != review_pending and decision.is_file() else None)
+
+    def _progress(self, published, prepared, state, round_count):
+        reviewed = 0
+        known = True
+        baseline = handoff = verdict = policy_state = None
+        pending = False
+        review_pending = publication_review(prepared)
+        for number, directory, outcome, decision in published:
+            awaiting_review = directory == review_pending or (number == round_count and state == 'IN_PROGRESS')
+            recorded = outcome is not None and (decision is not None or awaiting_review)
+            known = known and recorded
+            verdict = decision.get('verdict') if decision is not None else None
+            if decision is not None:
+                reviewed += 1
+                policy_state = decision.get('policy_state', policy_state)
+            pending = (outcome['kind'] == 'candidate' and decision is None) if recorded else None
+            if not recorded:
+                baseline = None
+            elif outcome['kind'] == 'candidate':
+                accepted = verdict is not None and verdict['decision'] == 'accept'
+                if accepted or baseline is None:
+                    if 'baseline_ref' in outcome:
+                        baseline = outcome['candidate_ref' if accepted else 'baseline_ref']
+                    else:
+                        candidate = json.loads((directory / 'candidate.json').read_text(encoding='utf-8'))
+                        baseline = candidate['commit' if accepted else 'base']
+        if published:
+            directory = published[-1][1]
+            handoff = extract_handoff((directory / 'result.md').read_text(encoding='utf-8'))
+        git_mode = self.path / '.git-worktrees'
+        if baseline is None and known and git_mode.is_file():
+            ref = json.loads(git_mode.read_text(encoding='utf-8'))['ref']
+            baseline = candidates.git(self.project, 'rev-parse', '--verify', ref)
+        return dict(reviewed_rounds=reviewed if known else None, pending_verdict=pending,
+                    baseline_ref=baseline, handoff=handoff, verdict=verdict,
+                    **({'policy_state': policy_state} if policy_state is not None else {}))
 
     def require_delivery_contract(self):
         for result in (self.path / 'steps').glob('step-*/result.md'):

@@ -167,8 +167,16 @@ TopicEngine(sys.argv[2], 'research').step()
     receipt = record(step)
     assert not (step / 'decision.json').exists() and 'resolved' not in receipt
     assert not (step.parent / 'step-02/probe.md').exists()
+    ref = json.loads((topic / '.git-worktrees').read_text())['ref']
+    assert git(project, 'rev-parse', ref) == receipt['commit']
+    publishing = cli(project, 'status')
+    assert publishing['publishing'] and publishing['pending_verdict'] is True
+    assert publishing['baseline_ref'] == receipt['base']
+    assert publishing['reviewed_rounds'] == 0 and publishing['verdict'] is None
     choose(topic, 'invalid')
-    cli(project, 'step')  # finish original publication and execute the second probe
+    recovered = cli(project, 'step')  # finish original publication and execute the second probe
+    assert recovered['baseline_ref'] == receipt['commit']
+    assert recovered['reviewed_rounds'] == 1
     assert (topic / 'reviews').read_text() == 'review\n'
     assert record(step)['resolved']
     assert json.loads((step / 'decision.json').read_text())['verdict']['reason'] == 'measured effect'
