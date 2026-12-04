@@ -55,7 +55,10 @@ print(role + ' live stderr', file=sys.stderr, flush=True)
 while not (root / ('release-' + role)).exists(): time.sleep(.05)
 if role == 'expert_finalize': sys.exit(9)
 if role == 'expert':
-    state.write_text((root / '.archa/topics/research/STATE.md').read_text() + '\nCurrent evidence remains uncertain.\n')
+    state.write_text('Current evidence remains uncertain.\n')
+    (state.parent / 'decision.json').write_text('{"status":"IN_PROGRESS"}')
+else:
+    (output.parent / 'outcome.json').write_text('{"kind":"diagnostic"}')
 output.write_text('# ' + role + ' material\n\n[Original](../../../../../evidence.md)')
 """)
             config = {role: {'provider': 'custom', 'command': [sys.executable, str(worker), role, '{state_file}', '{output_file}', str(root)], 'timeout_seconds': 60} for role in ('expert', 'executor')}
@@ -289,16 +292,21 @@ if 'Role: expert_revise' in text:
     assert '<current_probe>' in text and 'Measure the exact integer sum.' in text
     assert '<user_direction>' in text and 'Focus on negative integers' in text
     time.sleep(2)
-    state.write_text((topic / 'STATE.md').read_text())
+    state.write_text('Measure integer precision under the revised conditions.')
+    (state.parent / 'decision.json').write_text('{"status":"IN_PROGRESS"}')
     output.write_text('# Revised probe\n\nMeasure negative integer sums.')
     sys.exit(0)
 if role == 'expert':
-    state.write_text((topic / 'STATE.md').read_text())
-    if state == output: sys.exit(0)
+    state.write_text('The exact integer sum remains the comparison reference.')
+    if state == output:
+        (state.parent / 'decision.json').write_text('{"status":"BUDGET_EXHAUSTED"}')
+        sys.exit(0)
+    (state.parent / 'decision.json').write_text('{"status":"IN_PROGRESS"}')
     output.write_text('# Hypothesis and evidence\n\nHypothesis: float conversion loses integer precision.\n\nEvidence: baseline input 9007199254740993 produced 9007199254740992.\n\n## Probe design\n\nMeasure the exact integer sum.')
 else:
     expected = 'Measure negative integer sums.' if 'step-01' in output.parts else 'Measure the exact integer sum.'
     assert expected in text
+    (output.parent / 'outcome.json').write_text('{"kind":"diagnostic"}')
     output.write_text('Observed negative integer mismatch from revised probe. layer_cycles=120, vs 基线 −20%, PASS.')
 """)
                 (root / '.archa/workers.json').write_text(json.dumps({role: {
@@ -385,8 +393,8 @@ else:
                 commit.mkdir()
                 (commit / 'probe.md').write_text('Measure the exact integer sum.')
                 expect(summary).to_contain_text('发布中')
-                expect(button('批准继续')).to_be_disabled()
-                expect(button('反馈修订')).to_be_disabled()
+                expect(button('批准继续')).to_have_count(0)
+                expect(button('反馈修订')).to_have_count(0)
                 expect(page.get_by_label('追加轮数')).to_be_disabled()
                 button('恢复未完成的发布并继续').click()
                 expect(summary).to_contain_text('轮数耗尽', timeout=10000)
