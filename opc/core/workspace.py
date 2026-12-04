@@ -281,13 +281,15 @@ class TopicWorkspace:
         if published:
             directory = published[-1][1]
             handoff = extract_handoff((directory / 'result.md').read_text(encoding='utf-8'))
-        git_mode = self.path / '.git-worktrees'
-        if baseline is None and known and git_mode.is_file():
-            ref = json.loads(git_mode.read_text(encoding='utf-8'))['ref']
-            baseline = candidates.git(self.project, 'rev-parse', '--verify', ref)
+        if baseline is None and known and (self.path / '.git-worktrees').is_file():
+            baseline = self.git_baseline()
         return dict(reviewed_rounds=reviewed if known else None, pending_verdict=pending,
                     baseline_ref=baseline, handoff=handoff, verdict=verdict,
                     **({'policy_state': policy_state} if policy_state is not None else {}))
+
+    def git_baseline(self):
+        ref = json.loads((self.path / '.git-worktrees').read_text(encoding='utf-8'))['ref']
+        return candidates.git(self.project, 'rev-parse', '--verify', ref)
 
     def wait_for_publications(self, after_seq=0, timeout=0):
         if after_seq < 0:

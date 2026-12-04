@@ -104,6 +104,7 @@ class TopicEngine:
             elif (directory / 'candidate.json').exists():
                 raise ValueError('started candidate requires its original worktree probe')
         finalize = role == 'expert_finalize'
+        review = None
         if expert:
             body = state_file
             targets = [w.path / 'STATE.md']
@@ -115,7 +116,8 @@ class TopicEngine:
         else:
             body = output_file
             targets = [directory / name for name in ('result.md', 'outcome.json', 'candidate.json', 'candidate.patch')]
-        message = prompt(w, role, directory, state_file, output_file)
+        message = prompt(w, role, directory, state_file, output_file, status=status, review=review,
+                         candidate=candidate)
         original_body = None
         for repair in (False, True):
             check_stop(w)
