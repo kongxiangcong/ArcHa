@@ -6,6 +6,7 @@ import pytest
 
 from opc.tests.test_topic_cli import cli, project
 from opc.tests.test_topic_recovery import crash_step
+from opc.tests.worker_fixture import attempt_file
 
 
 INITIAL = 'artifacts/initial'
@@ -65,6 +66,9 @@ def test_accepted_reference_reaches_next_executor(project):
     assert json.loads((steps / 'step-01/outcome.json').read_text()) == first
     request(topic, verdict='accept', outcome={'kind': 'diagnostic'})
     assert cli(project, 'step')['next_action'] == 'executor'
+    review = attempt_file(steps / 'step-02', 'expert', 'prompt.md').read_text()
+    assert f'<outcome>\n{json.dumps(first)}\n</outcome>' in review
+    assert f'Resolve local baseline_ref and candidate_ref relative to {topic}.' in review
     assert cli(project, 'step')['completed_rounds'] == 2
     assert (steps / 'step-02/result.md').read_text() == f'Baseline received: {FIRST}'
 

@@ -1,19 +1,17 @@
 """Stateless role context, with historical evidence available on demand."""
 import json
 
-from ..core import candidates
-from ..core.workspace import review_round
 
-
-EXPERT = """- Keep STATE current: baseline, facts and evidence paths, explanations, hypotheses, closed branches and open questions. Absorb each result once. Leave goal rules in GOAL and past operations in their round.
-- Update the mechanism model as evidence arrives. Choose one question by goal benefit, information value and cost. For performance, distinguish local gains from end-to-end benefit on the critical path.
+EXPERT = """- Keep STATE current: baseline, facts and evidence paths, explanations, hypotheses, closed branches and open questions. Absorb each result once. Replace superseded findings and cite the source round. Keep goal rules and past operations in their original files.
+- Update the mechanism model as evidence arrives. Choose one question based on goal benefit, information value, cost and remaining rounds. For performance, distinguish local gains from end-to-end benefit on the critical path.
 - Give the probe's question, hypothesis and supporting evidence or rationale. State its scope and why the answer matters. Use the simplest sufficient method, list actions separately and say when to stop if later work depends on a finding.
 - Specify evidence and checks due this round. For authorized interventions, verify effect, correctness and goal benefit. Account for tests required by the goal before declaring completion.
-- Close branches with reasons and reopen conditions. Before BLOCKED, explain missing conditions and why no alternative remains. COMPLETED requires meeting the goal and does not authorize merge or publication.
+- Close branches with scoped reasons and reopen conditions. Change assumptions only within GOAL's authorization. Before BLOCKED, explain missing conditions and why no alternative remains. COMPLETED requires meeting the goal and does not authorize merge or publication.
 - Preserve the goal, budget and completed rounds."""
 
 EXECUTOR = """- Execute the current probe within the goal's authorization. Run checks due this round and record outcomes or missing conditions.
 - For code or configuration changes, verify the intervention took effect, correctness and benefit against baseline. {retention}
+- Open result.md with ## Handoff after any title. Briefly give observations and key checks, what changed in the current understanding, limits and reopen conditions, and evidence paths. Put long tables, commands and traces in the supporting detail.
 - Report actions, observations, evidence paths, conclusions and what remains in the workspace. Separate facts from hypotheses. Cite existing evidence and keep new artifacts only as needed for reproduction.
 - Leave the goal, state, budget and completed rounds intact. Expert decides the next step."""
 
@@ -23,15 +21,15 @@ def _section(tag, body):
     return f'<{tag}>\n{body}\n</{tag}>'
 
 
-def prompt(workspace, role, directory, state_file, output_file):
+def prompt(workspace, role, directory, state_file, output_file, *, status, review, candidate):
     topic = workspace.path
     expert = role.startswith('expert')
     parts = [f'Role: {role}', f'History (read only as needed): {topic / "steps"}']
     runbook = topic / 'RUNBOOK.md'
     if runbook.is_file():
         parts.append(f'Reference runbook (read only as needed): {runbook}')
-    review = review_round(directory, finalize=role == 'expert_finalize',
-                          revise=role == 'expert_revise') if expert else None
+    if expert:
+        parts.append(f'Remaining rounds: {status["max_rounds"] - status["completed_rounds"]}')
     retention = ("Follow the goal's candidate retention rules. By default, keep effective changes "
                  "and revert only your own ineffective changes.")
     git_mode = (topic / '.git-worktrees').exists()
@@ -40,27 +38,16 @@ def prompt(workspace, role, directory, state_file, output_file):
             if role != 'expert_finalize':
                 parts.append('Start each new or revised probe with exactly WORKSPACE: git-worktree '
                              'for source edits or WORKSPACE: read-only for investigation.')
-            if review and (review / 'candidate.json').exists():
-                record = json.loads((review / 'candidate.json').read_text())
-                tree = workspace.control / 'worktrees' / record['id']
-                parts.append(f'Review the retained candidate at {tree} (read only), commit {record["commit"]}, '
-                             f'base {record["base"]}, patch {review / "candidate.patch"} and result. '
-                             'In decision.json include a verdict object with decision ("accept" or "reject") '
-                             'and a nonempty reason.')
-        elif candidates.mode(directory / 'probe.md'):
-            retention = (
-                'Edit only the current detached worktree. Leave the tested source intact for Expert review. '
-                f'Keep evidence outside the worktree in {directory}. ArcHa snapshots Git-trackable files, '
-                'including new files. Explicitly stage any required ignored source.')
         else:
-            parts.append('Read-only probe: leave project source intact.')
-    elif expert and review:
-        outcome = json.loads((review / 'outcome.json').read_text(encoding='utf-8'))
-        if outcome['kind'] == 'candidate':
-            parts.append(f'Review the experiment against baseline {outcome["baseline_ref"]} and tested '
-                         f'candidate {outcome["candidate_ref"]}. Resolve local references relative to {topic}. '
-                         'In decision.json include a verdict object with decision ("accept" or "reject") '
-                         'and a nonempty reason.')
+            if candidate is not None:
+                baseline = candidate.data['base']
+                retention = ('Edit only the current detached worktree. Leave the tested source intact for Expert review. '
+                             f'Keep evidence outside the worktree in {directory}. ArcHa snapshots Git-trackable files, '
+                             'including new files. Explicitly stage any required ignored source.')
+            else:
+                baseline = workspace.git_baseline()
+                parts.append('Read-only probe: inspect baseline source at this commit and leave project source intact.')
+            parts.append(f'Current baseline: {baseline}')
     elif not expert:
         baseline = workspace.executor_baseline(directory)
         if baseline is None:
@@ -70,11 +57,11 @@ def prompt(workspace, role, directory, state_file, output_file):
     if expert:
         parts.append(f'Write the cognitive body to {state_file}. ArcHa writes the heading, STATUS and MAX_ROUNDS. '
                      f'Write {state_file.parent / "decision.json"} as a JSON object with status. '
-                     'Include verdict only when reviewing a candidate. Include policy_state only when the goal calls for a policy snapshot.')
+                     'Include verdict only when reviewing a candidate. Include policy_state only for a review whose goal calls for a snapshot.')
     else:
         delivery = f'Write the result to {output_file}. Write {output_file.parent / "outcome.json"} as a JSON object'
         if git_mode:
-            kind = 'candidate' if (directory / 'candidate.json').exists() else 'diagnostic'
+            kind = 'candidate' if candidate is not None else 'diagnostic'
             parts.append(f'{delivery} with kind "{kind}". Keep supporting evidence in {directory}.')
         else:
             parts.append(f'{delivery} with kind "diagnostic" or "candidate". A candidate requires '
@@ -88,24 +75,58 @@ def prompt(workspace, role, directory, state_file, output_file):
         _section('state', (topic / 'STATE.md').read_text()),
     ])
     if not expert:
+        parts.append("Use GOAL's Environment entry for setup and execution.")
+        if status['completed_rounds'] == 0:
+            parts.append('If the Environment entry or runbook specifies a short readiness check without a recorded receipt, '
+                         'run it within the goal scope and record the command and outcome in the result.')
         parts.append(_section('probe', (directory / 'probe.md').read_text()))
     else:
         if role == 'expert_finalize':
-            directive = ('Digest the final result and record the reasoning in the cognitive body. '
-                         'Set status to COMPLETED if the goal is met or BUDGET_EXHAUSTED with remaining gaps. '
+            basis = 'Digest the pending final result' if review else 'Finalize from current cognition'
+            directive = (f'{basis} and record the reasoning in the cognitive body. Set status to COMPLETED if the '
+                         'goal is met or BUDGET_EXHAUSTED with remaining gaps. '
                          'Finalization needs no new probe.')
+        elif role == 'expert_revise':
+            directive = ('Revise only the pending probe using the user direction. Carry forward the current cognition '
+                         'and settled reviews. Leave execution to the Executor. '
+                         f'Keep IN_PROGRESS and write one probe to {output_file}.')
         else:
-            if role == 'expert_revise':
-                directive = ('Revise the pending probe using the user direction. Do not execute it. '
-                             f'Keep IN_PROGRESS and write one probe to {output_file}.')
-            else:
-                directive = ('For COMPLETED or BLOCKED the cognitive body and decision are sufficient. '
-                             f'If continuing, set status to IN_PROGRESS and write one probe to {output_file}.')
+            directive = ('For COMPLETED or BLOCKED the cognitive body and decision are sufficient. '
+                         f'If continuing, set status to IN_PROGRESS and write one probe to {output_file}.')
+            if not review:
+                directive = 'Plan from the Environment entry in GOAL and the current cognition. ' + directive
         parts.append(_section('turn_directive', directive))
         if role == 'expert_revise':
             parts.append(_section('current_probe', (directory / 'probe.md').read_text()))
             parts.append(_section('user_direction', (directory / 'feedback.md').read_text()))
         if review:
-            for kind in ('probe', 'result'):
-                parts.append(_section(f'previous_{kind}', (review / f'{kind}.md').read_text()))
+            parts.extend(_review_context(workspace, review, status, git_mode))
     return '\n'.join(parts) + '\n'
+
+
+def _review_context(workspace, review, status, git_mode):
+    probe_path, result_path = review / 'probe.md', review / 'result.md'
+    outcome = json.loads((review / 'outcome.json').read_text(encoding='utf-8'))
+    parts = [f'Review round {int(review.name[5:])}. Original probe: {probe_path}. Original result: {result_path}.',
+             _section('outcome', json.dumps(outcome, ensure_ascii=False))]
+    if outcome['kind'] == 'candidate':
+        if git_mode:
+            record = json.loads((review / 'candidate.json').read_text(encoding='utf-8'))
+            tree = workspace.control / 'worktrees' / record['id']
+            parts.append(f'Review the retained candidate at {tree} (read only), commit {record["commit"]}, '
+                         f'base {record["base"]}, patch {review / "candidate.patch"}.')
+        else:
+            parts.append(f'Resolve local baseline_ref and candidate_ref relative to {workspace.path}.')
+        parts.append('In decision.json include a verdict object with decision ("accept" or "reject") '
+                     'and a nonempty reason grounded in the checks and goal criteria.')
+    if 'policy_state' in status:
+        parts.append(_section('policy_state', json.dumps(status['policy_state'], ensure_ascii=False)))
+    if status['handoff'] is not None:
+        parts.append(_section('handoff', status['handoff']))
+        parts.append('If the evidence or its scope is unclear, read the original probe and result and check '
+                     'the cited evidence before deciding.')
+    else:
+        parts.append('Handoff missing from the first content section. Review the full result and probe below.')
+        parts.append(_section('previous_probe', probe_path.read_text(encoding='utf-8')))
+        parts.append(_section('previous_result', result_path.read_text(encoding='utf-8')))
+    return parts

@@ -32,6 +32,9 @@ assert cwd == Path.cwd()
 step = output.parent.parent
 number = int(step.name[5:])
 prompt = sys.stdin.read()
+if 'Task: repair delivery' in prompt:
+    # The requested verdict is still invalid. Preserve all drafts for the failed repair.
+    sys.exit()
 if prompt.startswith('Role: expert'):
     state.write_text((topic / 'STATE.md').read_text().partition('\\n\\n')[2])
     decision = {'status': 'IN_PROGRESS'}
