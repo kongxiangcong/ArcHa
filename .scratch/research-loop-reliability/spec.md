@@ -1,6 +1,6 @@
 # 研究循环的可靠发布、进度观察与证据交接
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
@@ -67,3 +67,7 @@ Status: ready-for-agent
 ## Further Notes
 
 交付分三阶段。先以 P2、P9、P20 与中断恢复验收交付协议，再以用户可直接判断轮次、基线和失败原因验收观察能力，最后以输入成本及证据保留验收研究交接。部署涉及新运行时文件时同步核对固定部署清单，并更新既有引擎说明与 Worker 指令。Mul 轮次用作历史验收案例，本规格未重新测量这些实验。[设计依据](../../docs/design/research-loop-reliability.md) · [专题工作区决策](../../docs/adr/0001-topic-workspace.md)
+
+## Answer
+
+八张工单已在 `integration/research-loop-reliability` 合入并关闭。部署版 CLI、Observer HTTP 与 Chromium 验证了结果和审核分开发布、基线交接、失败补交、恢复、游标和活动判断。全量 Python 回归通过 225 项及 12 个子测试，跳过 4 项，其中可选 DSH 原生启动用例已单独通过。两项 Chromium 验收和前端生产构建也通过。使用方法及研究对照分别见 [引擎说明](../../opc/README.md) 和 [研究交接工单](issues/08-research-handoff.md#answer)。
