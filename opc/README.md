@@ -1,6 +1,6 @@
 # opc：专题研究引擎
 
-安装及工作台启动见 [仓库入口](../README.md)。本地部署入口 `python PROJECT/.archa/archa.py` 与安装后的 `opc` 使用同一 CLI。
+安装及使用见 [仓库入口](../README.md)。本地部署入口 `python PROJECT/.archa/archa.py` 与安装后的 `opc` 使用同一 CLI。
 
 所有命令都要求 `-p PROJECT --topic SLUG`：
 
@@ -51,7 +51,7 @@ Expert 在探针首行写 `WORKSPACE: read-only` 或 `WORKSPACE: git-worktree`�
 
 ## Worker 协议
 
-配置直接包含 `expert`、`executor`；各角色必须指定 `provider`（`codex`、`dsh` 或 `custom`）。可选 `model`（空字符串表示 CLI 默认值）、`timeout_seconds`（默认 1800 秒，正的有限数值）、字符串映射 `env`。`reasoning_effort` 只适用于 Codex；`command` 只适用于 custom，必须是非空 argv 数组。未知字段、不支持的选项、错误类型与不可用变量直接报错。`check` 只校验配置，不调用模型，也不证明任务环境就绪。
+配置直接包含 `expert`、`executor`；各角色必须指定 `provider`（`codex`、`dsh` 或 `custom`）。可选 `model`（空字符串表示 CLI 默认值）、`timeout_seconds`（默认 1800 秒，正的有限数值）、字符串映射 `env`。`reasoning_effort`、`max_transient_retries`（默认 2，范围 0..10）与 `retry_delay_seconds`（默认 30，正的有限数值）只适用于 Codex；`command` 只适用于 custom，必须是非空 argv 数组。未知字段、不支持的选项、错误类型与不可用变量直接报错。`check` 只校验配置，不调用模型，也不证明任务环境就绪。
 
 | custom 命令模板变量 | 含义 |
 | --- | --- |
@@ -62,13 +62,13 @@ Expert 在探针首行写 `WORKSPACE: read-only` 或 `WORKSPACE: git-worktree`�
 | `{state_file}` | Expert 临时状态；Executor 读取的正式状态 |
 | `{model}` | 必须明确配置非空模型；不使用此变量时无需填写 |
 
-模板按 argv 元素渲染，不提供 shell 转义；字面大括号写作 `{{` 与 `}}`。显式调用 shell 时由配置者负责引用。所有 Provider 完整继承宿主环境并叠加 `env`，沿用本机 HOME、登录与工具链。Codex 使用无状态、非交互 `exec --ephemeral --json`，继承用户 CLI 权限配置；权限不足直接失败，不自动放宽重试。DSH 使用 `dsh --profile headless --json -`，指定模型时通过临时 `--patch` 加载原生 `internal/config` 钩子，仅覆盖 `agent-default-model` 的 model，保留本机 provider、reasoningEffort 与配置表达式；调用结束删除补丁及模块。DSH 0.2.2-rc.1 的普通补丁会替换整个 config，不能用仅含 model 的补丁模拟深合并；模型为空不传补丁，继承本机配置。仅选择 DSH 时才需要安装和配置它。DSH headless 默认使用 API-key 路由，不默认启用交互登录存储；请按本机 DSH 配置设置认证。引擎不复制 HOME、登录文件或 CLI 会话，也不自动改变认证及权限配置。后续轮次可直接切换 Provider，继续读取专题权威材料。不要将 Codex `-o` 指向协议文件，它会用最终聊天摘要覆盖文件。
+模板按 argv 元素渲染，不提供 shell 转义；字面大括号写作 `{{` 与 `}}`。显式调用 shell 时由配置者负责引用。所有 Provider 完整继承宿主环境并叠加 `env`，沿用本机 HOME、登录与工具链。Codex 使用无状态、非交互 `exec --ephemeral --json`，继承用户 CLI 权限配置；权限不足直接失败，不自动放宽重试；仅对明确识别的 429/限流/5xx/网络重置等瞬态错误按 `max_transient_retries` 与 `retry_delay_seconds`（支持 `Retry-After` 且响应 `stop` 中断）冷却重试，stdout 与 stderr 分流保存（非空时保留 `worker.stderr.log`）。DSH 使用 `dsh --profile headless --json -`，指定模型时通过临时 `--patch` 加载原生 `internal/config` 钩子，仅覆盖 `agent-default-model` 的 model，保留本机 provider、reasoningEffort 与配置表达式；调用结束删除补丁及模块。DSH 0.2.2-rc.1 的普通补丁会替换整个 config，不能用仅含 model 的补丁模拟深合并；模型为空不传补丁，继承本机配置。仅选择 DSH 时才需要安装和配置它。DSH headless 默认使用 API-key 路由，不默认启用交互登录存储；请按本机 DSH 配置设置认证。引擎不复制 HOME、登录文件或 CLI 会话，也不自动改变认证及权限配置。后续轮次可直接切换 Provider，继续读取专题权威材料。不要将 Codex `-o` 指向协议文件，它会用最终聊天摘要覆盖文件。
 
 Expert 根据已有证据写 `STATE.md` 认知正文与 `decision.json`，继续时同时写 `probe.md` 交给 Executor 执行。Runtime 生成正式状态标题和授权预算。决策包含 `status`，待审候选还需提供 `verdict` 对象，其 `decision` 值为 `accept` 或 `reject`，`reason` 为非空理由。审核诊断结果时省略 `verdict`。按专题约定选填 `policy_state` 对象。读时沿用最近一次正式发布的快照，接受候选、策略结算和研究完成由 Expert 分别判断。
 
 Executor 在暂存目录写 `result.md` 与 `outcome.json`。纯调查、负结果和有效实验限制可交付 `{"kind":"diagnostic"}`。有待审候选的结果交付 `{"kind":"candidate"}`，引用式候选还需上述基线和候选字段。结果的首个内容区块 `## Handoff` 简述观测和校验、认知变化、适用或重开条件及证据位置。长表、命令和 Trace 通过路径按需阅读。
 
-暂存目录只放角色协议文件，原始证据和辅助材料保存在轮次目录。Worker 正常退出且归属进程结束后，Runtime 集中验证交付。有效正文遇到结构问题时，同一角色可在原暂存目录补交一次。修复仅接收错误、草稿路径与补交指令，保留原实测。超时、异常退出、制品丢失或再次交付失败会终止调用。实验正确性失败进入结果证据，由 Expert 裁决。原始 stdout/stderr 留在日志。每次调用的 Prompt、日志、Trace、回执及失败草稿在轮次 `.attempts/` 内按次保存，成功回执引用正式成果。
+暂存目录只放角色协议文件，原始证据和辅助材料保存在轮次目录。Worker 正常退出且归属进程结束后，Runtime 集中验证交付。有效正文遇到结构问题时，同一角色可在原暂存目录补交一次。修复仅接收错误、草稿路径与补交指令，保留原实测。超时、异常退出、制品丢失或再次交付失败会终止调用。实验正确性失败进入结果证据，由 Expert 裁决。原始 stdout/stderr 留在日志。每次调用的 Prompt、日志、Trace、回执（含耗时与观测到的 Token 用量）及失败草稿在轮次 `.attempts/` 内按次保存，成功回执引用正式成果。
 
 ### Worker configuration migration
 
@@ -99,13 +99,13 @@ Executor 在暂存目录写 `result.md` 与 `outcome.json`。纯调查、负结�
 
 追加预算在持锁下原子更新累计上限，保留历史用量；耗尽可转回 `IN_PROGRESS`，阻塞仍需显式恢复。预算检查先于派发，人工降低预算至已用量以下或无法覆盖待执行探针时报告具体错误并保留现场。
 
-Expert 审核时读取目标、当前认知、Handoff、outcome、候选身份、有效策略及剩余预算。缺少 Handoff 时交接完整结果和原探针。初次出题读取环境入口，重拟读取待执行探针及用户方向意见。Executor 收到本轮探针和正式基线。长命令和 case 说明可放在 `RUNBOOK.md`，讨论准备或首轮 Executor 可执行其中的短就绪检查并记录回执。认知正文按来源轮次替换过时认识，保留否定结果适用条件及重新打开的条件。[角色提示](adapters/prompts.py) · [专题工作区决策](../docs/adr/0001-topic-workspace.md)
+Expert 审核时读取目标、当前认知、Handoff、outcome、候选身份（Git 模式附带 `diff --stat`）、有效策略及剩余预算。缺少 Handoff 时交接完整结果和原探针。初次出题读取环境入口，重拟读取待执行探针及用户方向意见。Executor 收到本轮探针和正式基线；探针中可选以 `READ: 相对路径[:起始行-结束行]` 指定高价值文件切片（受总字节上限约束，不中断派发），专题目录下可选 `CONTEXT.md`（≤16 KiB）作为静态共享上下文置于固定前缀区。长命令和 case 说明可放在 `RUNBOOK.md`，讨论准备或首轮 Executor 可执行其中的短就绪检查并记录回执。认知正文按来源轮次替换过时认识，保留否定结果适用条件及重新打开的条件。[角色提示](adapters/prompts.py) · [专题工作区决策](../docs/adr/0001-topic-workspace.md)
 
 ## 独占、提交与恢复
 
 同一工程（含不同专题）最多一个执行者。运行、单步、恢复、追加预算和恢复清理持有稳定 `.archa/.run.lock` 文件上的 OS 独占锁；文件存在不表示持锁，不能用 PID 检查替代锁，也不在持锁期间删除或替换锁文件。`status` 只读，不清理或派发。
 
-当前执行描述记录专题、角色、轮次、时间、归属进程及停止状态，完整发布；它不是锁。引擎负责正常停止及清理，`stop` 与工作台只请求并等待归属进程树结束、恢复完成和锁释放。重复停止不影响后续新运行。崩溃恢复先取得独占权再处理可确认归属的残留进程；无法确认旧执行结束时明确报错并禁止派发，不按裸 PID 盲目终止进程。停止是中断当前调用，不是等本轮结束后暂停。
+当前执行描述记录专题、角色、轮次、时间、归属进程及停止状态，完整发布；它不是锁。引擎负责正常停止及清理，`stop`只请求并等待归属进程树结束、恢复完成和锁释放。重复停止不影响后续新运行。崩溃恢复先取得独占权再处理可确认归属的残留进程；无法确认旧执行结束时明确报错并禁止派发，不按裸 PID 盲目终止进程。停止是中断当前调用，不是等本轮结束后暂停。
 
 `status` 与 Observer 共享活动视图。`execution_lock_held` 表示工程锁占用，无法读取时为 `null`。确认归属后，`active_topic` 给出持锁专题，本专题显示 `running` 或 `stopping`，其他专题显示 `other_topic`。锁空闲且确认仅余残留记录时显示 `stale`，无法确认归属或退出情况时显示 `unknown`。`execution` 仅提供当前查询专题的记录。Linux 结合内核 `flock` 持有者和控制进程出生标识确认归属。
 
@@ -119,8 +119,6 @@ Expert 审核时读取目标、当前认知、Handoff、outcome、候选身份�
 
 项目本地部署、固定运行时显式升级及配置保留见 [仓库入口](../README.md)。部署文件清单只维护在 [initialize.py](../skills/archa-discuss/scripts/initialize.py) 的 `RUNTIME_FILES`，安装器复用；包含传递依赖与模板资源。
 
-工作台显示已执行轮次、已审核轮次、待审候选、正式基线和实时专题状态。展开轮次可阅读原始 Handoff、裁决理由和每次尝试的材料。执行 Trace 默认读取该角色的最新尝试，原始日志和以 `.events.jsonl` 保存的事件归档随尝试保留。Trace 的 `completed` 表示进程零退出，正式产物的发布情况以回执为准。旧日志可继续读取。
+`status` 显示已执行轮次、已审核轮次、待审候选、正式基线和专题状态。原始日志和以 `.events.jsonl` 保存的事件归档随尝试保留。Trace 的 `completed` 表示进程零退出，正式产物的发布情况以回执为准。旧日志可继续读取。
 
-使用 `status --after-seq 0 --timeout 30` 等待首次发布，之后将已读序号传给 `--after-seq`。第 N 轮结果和审核的序号分别为 `2N−1` 和 `2N`，审核通知读取该轮的历史决策。Observer 的 `GET /api/observer/v1/topics/{topic}/publications` 使用 `after_seq` 和 `timeout` 查询参数。响应包含 `notifications`、`latest_seq` 与 `timed_out`。发生错误时立即返回原因，其余情况等到发布结束且有新通知或专题终止，最多等到指定超时。省略超时可立即续读。
-
-工作台与 CLI 共用停止、继续、追加预算及重拟。HTTP `resume` 接受可选 `debug_probes`，`revise` 使用 `feedback` 字符串。探针断点保留当前正式探针，重拟成功后更新探针。专题详情的 `current_probe` 指向该材料。材料读取限制在允许的根目录，并以文本阅读原始内容。
+使用 `status --after-seq 0 --timeout 30` 等待首次发布，之后将已读序号传给 `--after-seq`。第 N 轮结果和审核的序号分别为 `2N−1` 和 `2N`，审核通知读取该轮的历史决策。响应包含 `notifications`、`latest_seq` 与 `timed_out`。发生错误时立即返回原因，其余情况等到发布结束且有新通知或专题终止，最多等到指定超时。省略超时可立即续读。

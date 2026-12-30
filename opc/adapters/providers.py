@@ -58,10 +58,14 @@ def configuration(workspace):
         provider = raw.get('provider')
         if provider not in ('codex', 'dsh', 'custom'):
             raise ValueError(role + ': unknown provider; expected codex, dsh or custom')
-        allowed = COMMON | {'codex': {'reasoning_effort'}, 'dsh': set(), 'custom': {'command'}}[provider]
+        allowed = COMMON | {'codex': {'reasoning_effort', 'max_transient_retries', 'retry_delay_seconds'},
+                            'dsh': set(), 'custom': {'command'}}[provider]
         if raw.keys() - allowed:
             raise ValueError(role + ': unknown fields or unsupported provider options: ' + ', '.join(sorted(raw.keys() - allowed)))
-        spec = {'timeout_seconds': 1800, 'model': '', 'env': {}, **raw}
+        defaults = {'timeout_seconds': 1800, 'model': '', 'env': {}}
+        if provider == 'codex':
+            defaults.update(max_transient_retries=2, retry_delay_seconds=30)
+        spec = {**defaults, **raw}
         timeout = spec['timeout_seconds']
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError(role + ': timeout_seconds must be positive and finite')
@@ -72,6 +76,13 @@ def configuration(workspace):
             raise ValueError(role + ': model must be a string, empty to use CLI defaults')
         if 'reasoning_effort' in spec and (not isinstance(spec['reasoning_effort'], str) or not spec['reasoning_effort'].strip() or '\0' in spec['reasoning_effort']):
             raise ValueError(role + ': reasoning_effort must be a nonempty string')
+        if provider == 'codex':
+            retries = spec['max_transient_retries']
+            if type(retries) is not int or not 0 <= retries <= 10:
+                raise ValueError(role + ': max_transient_retries must be an integer between 0 and 10')
+            delay = spec['retry_delay_seconds']
+            if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay <= 0:
+                raise ValueError(role + ': retry_delay_seconds must be positive and finite')
         if provider == 'custom':
             command = spec.get('command')
             if not isinstance(command, list) or not command or not all(isinstance(x, str) and x.strip() and '\0' not in x for x in command):
@@ -90,7 +101,7 @@ def launch(request):
     if spec['provider'] == 'codex':
         argv = ['codex', 'exec', '--ephemeral', '--json', '--skip-git-repo-check', '-C', str(request.project)]
         if not request.topic.is_relative_to(request.project):
-            argv.extend(['--add-dir', str(request.output_file.parent.parent)])
+            argv.extend(['--add-dir', str(request.topic)])
         if spec['model']:
             argv.extend(['--model', spec['model']])
         if 'reasoning_effort' in spec:

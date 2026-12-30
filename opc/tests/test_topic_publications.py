@@ -1,4 +1,4 @@
-"""Formal publication wait through the deployed CLI and Observer HTTP."""
+"""Formal publication wait through the deployed CLI."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
@@ -58,38 +58,35 @@ raise SystemExit(result)
     assert 'empty committed document' in cli(project, 'status', '--timeout', '.25', ok=False)
 
 
-def test_observer_replays_formal_diagnostic_history_after_recovery_and_budget_change(project):
-    pytest.importorskip('httpx')
-    TestClient = pytest.importorskip('fastapi.testclient').TestClient
-    from opc.observer.api import create_app
+def test_status_replays_formal_diagnostic_history_after_recovery_and_budget_change(project):
+    from opc.core.workspace import TopicWorkspace
 
     cli(project, 'init', '--goal', 'Observe evidence', '--max-rounds', '1')
     scripted(project)
     cli(project, 'step')
     crash_step(project, 'after-result.md')
 
-    endpoint = '/api/observer/v1/topics/research/publications'
+    wait = TopicWorkspace(project, 'research').wait_for_publications
     step = '.archa/topics/research/steps/step-01'
-    with TestClient(create_app(project)) as client, ThreadPoolExecutor(max_workers=1) as executor:
-        partial_result = client.get(endpoint)
-        assert partial_result.status_code == 200
-        assert partial_result.json()['publishing'] is True
-        assert partial_result.json()['latest_seq'] == 0
-        assert partial_result.json()['notifications'] == []
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        partial_result = wait()
+        assert partial_result['publishing'] is True
+        assert partial_result['latest_seq'] == 0
+        assert partial_result['notifications'] == []
 
         crash_step(project, 'after-STATE.md')
-        partial_review = client.get(endpoint, params={'after_seq': 0}).json()
+        partial_review = wait(0)
         assert partial_review['publishing'] is True
         assert partial_review['latest_seq'] == 1
         assert partial_review['notifications'] == [dict(
             seq=1, round=1, kind='result', outcome={'kind': 'diagnostic'}, result_path=step + '/result.md')]
 
-        waiter = executor.submit(client.get, endpoint, params={'after_seq': 0, 'timeout': 5})
+        waiter = executor.submit(wait, 0, 5)
         with pytest.raises(TimeoutError):
             waiter.result(timeout=.25)
         assert cli(project, 'step')['status'] == 'BUDGET_EXHAUSTED'
-        assert [item['seq'] for item in waiter.result(timeout=3).json()['notifications']] == [1, 2]
-        replay = client.get(endpoint, params={'after_seq': 1}).json()
+        assert [item['seq'] for item in waiter.result(timeout=3)['notifications']] == [1, 2]
+        replay = wait(1)
         cursor = replay['latest_seq']
         assert cursor == 2
         assert replay['status'] == 'BUDGET_EXHAUSTED'
@@ -98,18 +95,18 @@ def test_observer_replays_formal_diagnostic_history_after_recovery_and_budget_ch
         assert replay['timed_out'] is False
 
         assert cli(project, 'resume', '--add-rounds', '1', '--debug-probes')['probe_breakpoint']
-        reconnected = client.get(endpoint, params={'after_seq': 1}).json()
+        reconnected = wait(1)
         assert reconnected['status'] == 'IN_PROGRESS'
         assert reconnected['latest_seq'] == cursor
         assert reconnected['notifications'] == replay['notifications']
-        assert client.get(endpoint, params={'after_seq': cursor}).json()['notifications'] == []
+        assert wait(cursor)['notifications'] == []
 
         cli(project, 'step')
-        next_result = client.get(endpoint, params={'after_seq': cursor}).json()
+        next_result = wait(cursor)
         assert [(item['seq'], item['round'], item['kind']) for item in next_result['notifications']] == [
             (3, 2, 'result')]
         cli(project, 'step')
-        next_review = client.get(endpoint, params={'after_seq': next_result['latest_seq']}).json()
+        next_review = wait(next_result['latest_seq'])
         assert [(item['seq'], item['round'], item['kind']) for item in next_review['notifications']] == [
             (4, 2, 'review')]
 

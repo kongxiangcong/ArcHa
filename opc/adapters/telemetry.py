@@ -74,8 +74,9 @@ class Telemetry:
             self.failure(exc)
 
     def finish(self, outcome, code=None, context=None):
+        self.elapsed_seconds = round(time.monotonic() - self.started, 3)
         self.event(outcome, 'ok' if outcome == 'completed' else 'error',
-                   f'exit_code={code}; elapsed_seconds={time.monotonic() - self.started:.3f}' +
+                   f'exit_code={code}; elapsed_seconds={self.elapsed_seconds:.3f}' +
                    (f'; {context}' if context else ''))
         if self.stream is not None:
             try:

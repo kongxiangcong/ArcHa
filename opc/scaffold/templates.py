@@ -15,7 +15,7 @@ STATE = '''# Exploration State
 STATUS: IN_PROGRESS
 MAX_ROUNDS: {max_rounds}
 
-<!-- Keep current findings and evidence paths here. Leave past operations in their round. -->
+<!-- Keep current findings, evidence paths, and key codebase anchors (file:lines) here. Leave past operations in their round. -->
 ## 1. Confirmed facts and scope
 
 ## 2. Mechanism model and explanations

@@ -41,17 +41,6 @@ python tools/install_research_skills.py --destination /path/to/skills
 
 详细命令、状态与提交恢复协议见 [引擎说明](opc/README.md)，讨论和执行步骤分别见 [archa-discuss](skills/archa-discuss/SKILL.md)、[archa-run](skills/archa-run/SKILL.md)。开发者也可 `pip install -e .` 使用同一 CLI 的 `opc` 命令。
 
-工作台显示专题状态、Expert/Executor/收尾日志与材料，默认只读；加 `--control` 开启停止、继续和追加轮数：
-
-```bash
-pip install -e '.[observer]'
-npm --prefix web ci
-npm --prefix web run build
-python -m opc.observer --project /path/to/project --control
-```
-
-打开 `http://127.0.0.1:8765`。`python -m opc.observer --demo` 使用临时离线演示材料。工作台只绑定本机地址，材料阅读不会执行原始 HTML。
-
-开发验证：`python -m pytest -q` 收集核心与工具测试；`npm --prefix web run build` 完成类型检查和生产构建。安装 Playwright/Chromium 后运行 `tools/observer_browser_smoke.py` 与 `tools/workbench_control_smoke.py`，验证真实浏览器和后端流程。跨平台边界见 [说明](docs/cross-platform.md)。
+开发验证可用 `python -m pytest -q` 收集核心与工具测试。跨平台边界见 [说明](docs/cross-platform.md)。
 
 实现依据：[专题工作区 ADR](docs/adr/0001-topic-workspace.md)、[术语表](GLOSSARY.md)。旧 `.opc/` 运行格式已退役；原始研究数据与验证记录保留，不迁移或自动继续执行；被替代的根方案和 S1–S5 规格／工单通过 Git 查找。

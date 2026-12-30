@@ -7,11 +7,18 @@ import uuid
 
 
 def git(cwd, *args, stdout=subprocess.PIPE):
-    result = subprocess.run(['git', '-C', str(cwd), *args], stdout=stdout, stderr=subprocess.PIPE)
+    env = {**os.environ, 'LC_ALL': 'C'}
+    result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(cwd), *args],
+                            stdout=stdout, stderr=subprocess.PIPE, env=env)
     if result.returncode:
         detail = os.fsdecode(result.stderr).strip() or f'exited with status {result.returncode}'
         raise ValueError(f'{cwd}: git {" ".join(args)}: {detail}')
     return os.fsdecode(result.stdout).strip() if result.stdout is not None else None
+
+
+def diff_stat(project, base, commit):
+    return git(project, 'diff', '--stat', '--no-ext-diff', '--no-textconv', '--no-color',
+               '--submodule=short', base, commit, '--')
 
 
 def save(path, data):

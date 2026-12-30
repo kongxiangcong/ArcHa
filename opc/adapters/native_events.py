@@ -7,8 +7,27 @@ def text(value):
 
 
 class NativeEvents:
+    MAX_ERRORS = 8
+
     def __init__(self, provider):
         self.provider = provider
+        self.usage = None
+        self.errors = []
+
+    def _record_usage(self, input_tokens, output_tokens, cached_input_tokens=0):
+        values = (input_tokens, output_tokens, cached_input_tokens)
+        if not all(type(v) is int and v >= 0 for v in values):
+            return
+        if self.usage is None:
+            self.usage = {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0, 'turns': 0}
+        self.usage['input_tokens'] += input_tokens
+        self.usage['cached_input_tokens'] += cached_input_tokens
+        self.usage['output_tokens'] += output_tokens
+        self.usage['turns'] += 1
+
+    def _record_error(self, detail):
+        if detail and len(self.errors) < self.MAX_ERRORS:
+            self.errors.append(detail[:1000])
 
     def parse(self, line):
         try:
@@ -37,9 +56,13 @@ class NativeEvents:
                 usage = value['usage']
                 if not isinstance(usage, dict) or not {'inputTokens', 'outputTokens'} <= usage.keys():
                     raise ValueError('DSH step_end: malformed usage')
+                cached = usage.get('cachedInputTokens', usage.get('cacheReadInputTokens', 0))
+                self._record_usage(usage['inputTokens'], usage['outputTokens'], cached)
                 return ('usage', 'usage', 'info', text(usage))
             if kind == 'error':
-                return ('diagnostic', 'provider error', 'error', text(value['message']))
+                detail = text(value['message'])
+                self._record_error(detail)
+                return ('diagnostic', 'provider error', 'error', detail)
         elif self.provider == 'codex':
             if kind in ('item.started', 'item.completed'):
                 item = value['item']
@@ -53,7 +76,10 @@ class NativeEvents:
                 usage = value['usage']
                 if not isinstance(usage, dict) or not {'input_tokens', 'output_tokens'} <= usage.keys():
                     raise ValueError('Codex turn.completed: malformed usage')
+                self._record_usage(usage['input_tokens'], usage['output_tokens'], usage.get('cached_input_tokens', 0))
                 return ('usage', 'usage', 'info', text(usage))
             if kind in ('error', 'turn.failed'):
-                return ('diagnostic', 'provider error', 'error', text(value['message'] if kind == 'error' else value['error']))
+                detail = text(value['message'] if kind == 'error' else value['error'])
+                self._record_error(detail)
+                return ('diagnostic', 'provider error', 'error', detail)
         return None

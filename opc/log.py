@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import re
+from .core.attempts import topic_usage
 from .core.workspace import TopicWorkspace
 
 
@@ -28,7 +29,7 @@ def understanding(path):
                         excerpt_text(section.partition('\n')[2]) for section in sections[1:])
 
 
-def round_progress(status):
+def round_progress(status, usage=None):
     reviewed = status['reviewed_rounds']
     pending = status['pending_verdict']
     pending_text = {True: 'yes', False: 'no', None: 'unknown'}[pending]
@@ -39,6 +40,12 @@ def round_progress(status):
              f"- **Formal baseline** {status['baseline_ref'] or 'unknown'}"]
     if 'policy_state' in status:
         lines.append('- **Policy snapshot** ' + json.dumps(status['policy_state'], ensure_ascii=False))
+    if usage is not None:
+        inp = usage['input_tokens']
+        cached = usage['cached_input_tokens']
+        rate = f' ({cached / inp * 100:.1f}% cached)' if inp else ''
+        lines.append(f"- **Recorded token usage** input {inp:,}{rate}, output {usage['output_tokens']:,} "
+                     f"across {usage['calls']} calls ({usage['repairs']} repairs)")
     if status['completed_rounds']:
         if status['handoff'] is None:
             lines.append('- **Latest Handoff** unknown')
@@ -66,7 +73,7 @@ def generate_report(project: Path, topic: str) -> Path:
                  f"The topic is **{status['status']}**. Next action is {status['next_action']}."]
         if status['status'] == 'COMPLETED':
             parts.append('The research objective was achieved.')
-        parts.extend(round_progress(status))
+        parts.extend(round_progress(status, topic_usage(workspace.path)))
         parts.extend(['## Research objective\n\n[Source: GOAL.md](GOAL.md)\n\n' +
                       excerpt(workspace.path / 'GOAL.md'),
                       '## Current understanding and remaining questions\n\n[Source: STATE.md](STATE.md)\n\n' +

@@ -1,11 +1,32 @@
 """Single role dispatch with explicit prepared and published output boundaries."""
 from contextlib import contextmanager
 import re
+import shutil
+import time
 from . import candidates
 from .attempts import Attempt
 from .workspace import DeliveryError, TopicWorkspace, draft_text, review_round
 from ..adapters.prompts import prompt
-from ..adapters.worker import invoke
+from ..adapters.providers import configuration
+from ..adapters.worker import TransientWorkerError, invoke
+
+
+def _clear_stage(stage):
+    for entry in list(stage.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink(missing_ok=True)
+
+
+def _sleep_cooperative(workspace, seconds, check_stop):
+    deadline = time.monotonic() + seconds
+    while True:
+        check_stop(workspace)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(.2, remaining))
 
 
 class TopicEngine:
@@ -124,35 +145,54 @@ class TopicEngine:
             targets = [directory / name for name in ('result.md', 'outcome.json', 'candidate.json', 'candidate.patch')]
         message = prompt(w, role, directory, state_file, output_file, status=status, review=review,
                          candidate=candidate, baseline=baseline)
+        spec = configuration(w)['expert' if expert else 'executor']
+        max_retries = spec.get('max_transient_retries', 0)
+        base_delay = spec.get('retry_delay_seconds', 30)
         original_body = None
+        commit = None
         for repair in (False, True):
-            check_stop(w)
-            attempt = Attempt.start(directory, role, message, repair=repair)
-            try:
-                invoke(w, role, state_file, output_file, attempt,
-                       workdir=candidate.tree if candidate else w.project)
-                if repair and body.read_bytes() != original_body.read_bytes():
-                    raise DeliveryError(f'{body}: repair changed the original body')
-                attempt.stage_publication(w.project, targets)
-                if expert:
-                    commit = w.prepare_expert(directory, status['max_rounds'], finalize=finalize, revise=revise)
-                else:
-                    w.prepare_result(directory, baseline, candidate)
-            except DeliveryError as exc:
-                attempt.preserve_draft(stage, exc)
-                if repair:
-                    raise
-                original_body = attempt.path / 'drafts' / body.name
+            prepared = False
+            for transient in range(max_retries + 1):
+                check_stop(w)
+                attempt = Attempt.start(directory, role, message, repair=repair)
                 try:
-                    draft_text(original_body)
-                except DeliveryError:
-                    raise exc from None
-                message = repair_prompt(role, body, exc, git_worktrees=git_worktrees,
-                                        needs_verdict=bool(review and status['pending_verdict']))
-            except (OSError, ValueError) as exc:
-                attempt.preserve_draft(stage, exc)
-                raise
-            else:
+                    invoke(w, role, state_file, output_file, attempt,
+                           workdir=candidate.tree if candidate else w.project)
+                    if repair and body.read_bytes() != original_body.read_bytes():
+                        raise DeliveryError(f'{body}: repair changed the original body')
+                    attempt.stage_publication(w.project, targets)
+                    if expert:
+                        commit = w.prepare_expert(directory, status['max_rounds'], finalize=finalize, revise=revise)
+                    else:
+                        w.prepare_result(directory, baseline, candidate)
+                    prepared = True
+                    break
+                except TransientWorkerError as exc:
+                    attempt.preserve_draft(stage, exc)
+                    if transient >= max_retries:
+                        raise
+                    if repair:
+                        shutil.copyfile(original_body, body)
+                    else:
+                        _clear_stage(stage)
+                    delay = exc.retry_after if exc.retry_after is not None else min(base_delay * (2 ** transient), 300.0)
+                    _sleep_cooperative(w, delay, check_stop)
+                except DeliveryError as exc:
+                    attempt.preserve_draft(stage, exc)
+                    if repair:
+                        raise
+                    original_body = attempt.path / 'drafts' / body.name
+                    try:
+                        draft_text(original_body)
+                    except DeliveryError:
+                        raise exc from None
+                    message = repair_prompt(role, body, exc, git_worktrees=git_worktrees,
+                                            needs_verdict=bool(review and status['pending_verdict']))
+                    break
+                except (OSError, ValueError) as exc:
+                    attempt.preserve_draft(stage, exc)
+                    raise
+            if prepared:
                 break
         try:
             if expert:

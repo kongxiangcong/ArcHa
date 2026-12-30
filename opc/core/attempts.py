@@ -45,9 +45,13 @@ class Attempt:
                              encoding='utf-8')
         os.replace(temporary, self.receipt)
 
-    def record_exit(self, status, code, error):
+    def record_exit(self, status, code, error, *, elapsed_seconds=None, usage=None):
         data = self.read()
         data['worker'] = dict(status=status, exit_code=code, **({'error': error} if error else {}))
+        if elapsed_seconds is not None:
+            data['elapsed_seconds'] = round(elapsed_seconds, 3)
+        if usage:
+            data['usage'] = dict(usage)
         self.write(data)
 
     def stage_publication(self, project, targets):
@@ -79,3 +83,101 @@ class Attempt:
             data['worker']['status'] = 'interrupted'
         data['publication'] = dict(status='interrupted' if interrupted else 'failed', error=str(error))
         self.write(data)
+
+
+def _read_receipt(path):
+    receipt = path / 'receipt.json'
+    if not receipt.is_file() or receipt.is_symlink():
+        return None
+    try:
+        data = json.loads(receipt.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _add_usage(totals, usage):
+    if not isinstance(usage, dict):
+        return False
+    inp = usage.get('input_tokens')
+    out = usage.get('output_tokens')
+    cached = usage.get('cached_input_tokens', 0)
+    turns = usage.get('turns', 1)
+    if not all(type(v) is int and v >= 0 for v in (inp, out, cached, turns)):
+        return False
+    totals['input_tokens'] += inp
+    totals['cached_input_tokens'] += cached
+    totals['output_tokens'] += out
+    totals['turns'] += turns
+    return True
+
+
+def round_attempt_summary(directory):
+    paths = attempt_paths(directory)
+    if not paths:
+        return None
+    totals = {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0, 'turns': 0}
+    has_usage = False
+    repairs = 0
+    elapsed = 0.0
+    has_elapsed = False
+    roles = {}
+    for path in paths:
+        role = path.name.split('-', 1)[1]
+        data = _read_receipt(path)
+        if data is None:
+            continue
+        if data.get('repair'):
+            repairs += 1
+        secs = data.get('elapsed_seconds')
+        if isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs >= 0:
+            elapsed += secs
+            has_elapsed = True
+        usage = data.get('usage')
+        if _add_usage(totals, usage):
+            has_usage = True
+        entry = roles.setdefault(role, {'calls': 0, 'repairs': 0})
+        entry['calls'] += 1
+        if data.get('repair'):
+            entry['repairs'] += 1
+        worker = data.get('worker') if isinstance(data.get('worker'), dict) else {}
+        pub = data.get('publication') if isinstance(data.get('publication'), dict) else {}
+        if 'status' in worker:
+            entry['worker_status'] = worker['status']
+        if 'status' in pub:
+            entry['publication_status'] = pub['status']
+        if isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs >= 0:
+            entry['elapsed_seconds'] = round(entry.get('elapsed_seconds', 0.0) + secs, 3)
+    if not roles:
+        return None
+    summary = {'calls': sum(item['calls'] for item in roles.values()), 'repairs': repairs, 'roles': roles}
+    if has_elapsed:
+        summary['elapsed_seconds'] = round(elapsed, 3)
+    if has_usage:
+        summary['usage'] = totals
+    return summary
+
+
+def topic_usage(topic_path):
+    steps = topic_path / 'steps'
+    if not steps.is_dir() or steps.is_symlink():
+        return None
+    totals = {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0, 'turns': 0}
+    has_usage = False
+    calls = 0
+    repairs = 0
+    for directory in sorted(steps.glob('step-*')):
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        for path in attempt_paths(directory):
+            data = _read_receipt(path)
+            if data is None:
+                continue
+            calls += 1
+            if data.get('repair'):
+                repairs += 1
+            if _add_usage(totals, data.get('usage')):
+                has_usage = True
+    if not has_usage:
+        return None
+    return {**totals, 'calls': calls, 'repairs': repairs}

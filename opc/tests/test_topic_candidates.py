@@ -384,3 +384,55 @@ def test_next_executor_refuses_private_ref_drift_after_formal_accept(project):
     step = topic / 'steps/step-02'
     assert not (step / 'result.md').exists()
     assert not (step / 'candidate.json').exists()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX executable fixture')
+def test_worktree_ignores_host_hooks_passes_topic_add_dir_and_diff_stat(project, monkeypatch):
+    import os
+    from opc.tests.worker_fixture import attempt_file
+
+    git(project, 'init', '-q')
+    (project / 'source').write_text('original\n')
+    git(project, 'add', 'source')
+    git(project, '-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'initial')
+    hook = project / '.git/hooks/post-checkout'
+    hook.write_text('#!/bin/sh\necho host-hook-failed >&2\nexit 99\n')
+    hook.chmod(0o755)
+
+    cli(project, 'init', '--git-worktrees', '--goal', 'Verify worktree bounds', '--max-rounds', '2')
+    topic = project / '.archa/topics/research'
+    binary = project / 'bin/codex'
+    binary.parent.mkdir(exist_ok=True)
+    binary.write_text('#!' + sys.executable + '\n' + f'''import json, pathlib, re, sys
+topic = pathlib.Path({str(topic)!r})
+prompt = sys.stdin.read()
+if prompt.startswith('Role: expert'):
+    state = pathlib.Path(re.search(r'Write the cognitive body to (.+?)\\. ArcHa', prompt)[1])
+    probe = pathlib.Path(re.search(r'write one probe to (.+)\\.', prompt)[1])
+    decision = {{'status': 'IN_PROGRESS'}}
+    if 'Review the retained candidate' in prompt:
+        assert '<candidate_diff_stat>' in prompt and 'source' in prompt
+        decision['verdict'] = {{'decision': 'accept', 'reason': 'diff stat verified'}}
+    state.write_text('Reviewed.')
+    state.with_name('decision.json').write_text(json.dumps(decision))
+    probe.write_text('WORKSPACE: git-worktree\\nEdit source')
+else:
+    assert '--add-dir' in sys.argv
+    assert sys.argv[sys.argv.index('--add-dir') + 1] == str(topic)
+    (pathlib.Path.cwd() / 'source').write_text('updated\\nline2\\n')
+    output = pathlib.Path(re.search(r'Write the result to (.+?)\\. Write ', prompt)[1])
+    output.write_text('## Handoff\\nUpdated source.\\n')
+    output.with_name('outcome.json').write_text(json.dumps({{'kind': 'candidate'}}))
+''')
+    binary.chmod(0o755)
+    monkeypatch.setenv('PATH', str(binary.parent) + os.pathsep + os.environ['PATH'])
+    (project / '.archa/workers.json').write_text(json.dumps({
+        'expert': {'provider': 'codex'},
+        'executor': {'provider': 'codex'},
+    }))
+
+    assert cli(project, 'step')['next_action'] == 'executor'
+    assert cli(project, 'step')['completed_rounds'] == 1
+    assert cli(project, 'step')['reviewed_rounds'] == 1
+    review_prompt = attempt_file(topic / 'steps/step-02', 'expert', 'prompt.md').read_text()
+    assert '<candidate_diff_stat>' in review_prompt and 'source' in review_prompt

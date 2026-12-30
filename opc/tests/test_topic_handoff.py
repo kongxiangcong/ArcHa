@@ -140,3 +140,54 @@ def test_probe_selection_and_revision_leave_settled_evidence_on_disk(project):
     assert 'Remaining rounds: 2' in prompt and 'Plan from the Environment entry in GOAL' in prompt
     assert '<current_probe>' not in prompt and '<user_direction>' not in prompt and '<outcome>' not in prompt
     assert (first / 'decision.json').read_bytes() == prior_review
+
+
+def test_static_prefix_order_shared_context_and_read_anchors(project):
+    cli(project, 'init', '--goal', 'Optimize scheduling pass', '--max-rounds', '2')
+    scripted(project)
+    topic = project / '.archa/topics/research'
+    (topic / 'CONTEXT.md').write_text('Invariant: SRAM cap is 4 MiB.\n')
+    (topic / 'RUNBOOK.md').write_text('Runbook line 1\nRunbook line 2\n')
+    (project / 'src').mkdir()
+    (project / 'src/sched.py').write_text('line1\nline2\nline3\nline4\nline5\n')
+    (project.parent / 'outside.txt').write_text('TOP_SECRET_OUTSIDE\n')
+
+    cli(project, 'step')
+    step = topic / 'steps/step-01'
+    expert_prompt = attempt_file(step, 'expert', 'prompt.md').read_text()
+    assert expert_prompt.startswith('Role: expert\n')
+    assert (expert_prompt.index('<role_instructions>') < expert_prompt.index('<goal>')
+            < expert_prompt.index('<shared_context>') < expert_prompt.index('<state>')
+            < expert_prompt.index('Remaining rounds:'))
+    assert 'Invariant: SRAM cap is 4 MiB.' in expert_prompt
+
+    (step / 'probe.md').write_text(
+        '# Probe\n'
+        'READ: src/sched.py:2-4\n'
+        'READ: RUNBOOK.md:1-1\n'
+        'READ: ../outside.txt\n'
+        'READ: missing.py\n'
+        '```markdown\n'
+        'READ: src/sched.py:1-1\n'
+        '```\n'
+    )
+    cli(project, 'step')
+    exec_prompt = attempt_file(step, 'executor', 'prompt.md').read_text()
+    assert exec_prompt.startswith('Role: executor\n')
+    assert (exec_prompt.index('<role_instructions>') < exec_prompt.index('<goal>')
+            < exec_prompt.index('<shared_context>') < exec_prompt.index('<state>')
+            < exec_prompt.index('Write the result to ') < exec_prompt.index('<probe>')
+            < exec_prompt.index('<read_context>'))
+    assert '--- src/sched.py:2-4 ---\nline2\nline3\nline4' in exec_prompt
+    assert '--- RUNBOOK.md:1-1 ---\nRunbook line 1' in exec_prompt
+    assert 'TOP_SECRET_OUTSIDE' not in exec_prompt
+    assert '../outside.txt (read on demand:' in exec_prompt
+    assert 'missing.py (read on demand: file not found)' in exec_prompt
+    assert '--- src/sched.py:1-1 ---' not in exec_prompt
+
+    # Oversized CONTEXT.md degrades to path reference instead of inlining.
+    (topic / 'CONTEXT.md').write_text('x' * 20000)
+    cli(project, 'step')
+    next_expert = attempt_file(topic / 'steps/step-02', 'expert', 'prompt.md').read_text()
+    assert '<shared_context>' not in next_expert
+    assert 'exceeds 16384 bytes inline limit' in next_expert
